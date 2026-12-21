@@ -116,10 +116,11 @@ class AdapterHost:
     behind one narrow interface.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, store: Any | None = None, capabilities: Any | None = None) -> None:
         from .capabilities import CapabilityRegistry
 
-        self.capabilities = CapabilityRegistry()
+        self.capabilities = capabilities or CapabilityRegistry()
+        self.store = store
         self._adapters: dict[str, NativeAdapter] = {}
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
@@ -136,7 +137,9 @@ class AdapterHost:
                 if detected.provider_id != provider_id:
                     raise AdapterError("Adapter provider_id does not match detected capability manifest")
                 await adapter.start()
-                self.capabilities.register(detected)
+                if self.store is not None:
+                    self.store.save_capability_manifest(detected.to_dict())
+                self.capabilities.register(detected, replace=True)
                 self._adapters[provider_id] = adapter
             except BaseException:
                 try:
