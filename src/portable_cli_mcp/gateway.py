@@ -154,6 +154,7 @@ class MCPGatewayService:
                 raise ValueError("progressToken must be finite")
         if stream and progress_token is None:
             raise ValueError("stream mode requires an MCP progressToken")
+        if stream:
             try:
                 self.bridge.store.get_run_by_request_id(request_id)
                 duplicate = True
@@ -163,7 +164,7 @@ class MCPGatewayService:
             async for event in self.bridge.stream(provider_id, request):
                 streamed += 1
                 if event_publisher is not None and not duplicate:
-                    payload = {
+                    event_payload = {
                         "run_id": event["run_id"],
                         "sequence": event["sequence"],
                         "event_type": event["event_type"],
@@ -176,7 +177,7 @@ class MCPGatewayService:
                             "params": {
                                 "level": "info",
                                 "logger": "portable-cli-mcp",
-                                "data": payload,
+                                "data": event_payload,
                             },
                         },
                         {
@@ -192,8 +193,6 @@ class MCPGatewayService:
                         try:
                             await event_publisher(notification)
                         except Exception:
-                            # A disconnected observer must not interrupt a provider
-                            # operation whose outcome can still be recorded.
                             continue
             run = self.bridge.store.get_run_by_request_id(request_id)
             if event_publisher is not None and not duplicate:
