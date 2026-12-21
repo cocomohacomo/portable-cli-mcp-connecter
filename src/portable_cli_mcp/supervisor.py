@@ -152,7 +152,10 @@ class Supervisor:
                             else:
                                 process.kill()
                         except (ProcessLookupError, PermissionError, OSError):
-                            process.kill()
+                            try:
+                                process.kill()
+                            except ProcessLookupError:
+                                pass
         if self._tasks:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._tasks.clear()
