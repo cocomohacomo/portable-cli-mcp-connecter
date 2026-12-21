@@ -83,7 +83,7 @@ class AdapterWorkerRPCServer:
         self._adapter_closed = False
         self._stream_slots = asyncio.Semaphore(max_streams)
         self._identity = WorkerIdentity(
-            adapter.provider_id, os.getpid(), secrets.token_urlsafe(18)
+            adapter.provider_id, os.getpid(), secrets.token_hex(16)
         )
         handlers = {
             "adapter.describe": self._describe,
