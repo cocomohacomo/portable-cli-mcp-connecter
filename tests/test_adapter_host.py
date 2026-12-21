@@ -1,0 +1,83 @@
+import unittest
+
+from portable_cli_mcp.adapter import (
+    AdapterError,
+    AdapterEvent,
+    AdapterHealth,
+    AdapterHost,
+    AdapterRequest,
+    AdapterResult,
+)
+from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
+
+
+class FakeAdapter:
+    provider_id = "fake"
+
+    def __init__(self, status=CapabilityStatus.AVAILABLE, mismatch=False):
+        self.status = status
+        self.mismatch = mismatch
+        self.closed = False
+
+    async def detect_capabilities(self):
+        return ProviderCapabilities(
+            provider_id="fake",
+            provider_version="1.0",
+            adapter_version="test",
+            primary_interface="fake-native",
+            capabilities=(Capability("session.send", "Send", status=self.status),),
+        )
+
+    async def start(self):
+        return None
+
+    async def invoke(self, request):
+        return AdapterResult("wrong" if self.mismatch else request.request_id, "succeeded")
+
+    async def stream(self, request):
+        yield AdapterEvent("e1", 0, "started")
+        yield AdapterEvent("e2", 1, "completed")
+
+    async def cancel(self, request_id):
+        return True
+
+    async def health(self):
+        return AdapterHealth("healthy", True, "1.0")
+
+    async def close(self):
+        self.closed = True
+
+
+class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invoke_requires_detected_available_capability(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter(CapabilityStatus.UNKNOWN))
+        with self.assertRaises(Exception):
+            await host.invoke("fake", AdapterRequest("r1", "session.send"))
+        await host.close()
+
+    async def test_invoke_preserves_request_correlation(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter(mismatch=True))
+        with self.assertRaises(AdapterError):
+            await host.invoke("fake", AdapterRequest("r1", "session.send"))
+        await host.close()
+
+    async def test_stream_enforces_monotonic_sequence(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter())
+        events = [event async for event in host.stream("fake", AdapterRequest("r1", "session.send"))]
+        self.assertEqual([event.sequence for event in events], [0, 1])
+        await host.close()
+
+    async def test_close_unregisters_provider(self):
+        host = AdapterHost()
+        adapter = FakeAdapter()
+        await host.start_adapter(adapter)
+        await host.close()
+        self.assertTrue(adapter.closed)
+        self.assertEqual(host.capabilities.list_providers(), ())
+
+
+if __name__ == "__main__":
+    unittest.main()
