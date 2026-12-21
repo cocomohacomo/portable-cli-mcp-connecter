@@ -66,7 +66,11 @@ class ClaudeAgentSDKAdapter:
         ) for cid, title in (
             ("session.send", "Send prompt"), ("session.stream", "Stream messages"),
             ("session.cancel", "Interrupt active turn"), ("session.resume", "Resume session"),
-            ("session.list", "List sessions"), ("session.fork", "Fork session"),
+            ("session.list", "List sessions"), ("session.info", "Read session metadata"),
+            ("session.messages", "Read session transcript"), ("session.fork", "Fork session"),
+            ("session.delete", "Delete session"), ("session.rename", "Rename session"),
+            ("session.tag", "Tag session"), ("session.subagents", "List subagents"),
+            ("session.subagent_messages", "Read subagent transcript"),
             ("permission.request", "Permission decisions"), ("hooks", "Lifecycle hooks"),
             ("tools.invoke", "Native tool execution"), ("mcp.connect", "MCP server connections"),
             ("files.diff", "File changes and diffs"), ("terminal.io", "Terminal I/O"),
@@ -111,6 +115,67 @@ class ClaudeAgentSDKAdapter:
         return self._client
 
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
+        if request.operation in {
+            "session.info", "session.messages", "session.delete",
+            "session.rename", "session.tag", "session.subagents",
+            "session.subagent_messages",
+        }:
+            if not self._started or self._sdk is None:
+                raise AdapterError("Claude Agent SDK adapter is not started")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            directory = request.payload.get("directory", self.cwd)
+            if directory is not None and not isinstance(directory, str):
+                raise ValueError("directory must be a string or null")
+            limit = request.payload.get("limit")
+            offset = request.payload.get("offset", 0)
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+                raise ValueError("limit must be a non-negative integer")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError("offset must be a non-negative integer")
+            if request.operation == "session.info":
+                value = await asyncio.to_thread(self._sdk.get_session_info, session_id, directory=directory)
+                return AdapterResult(request.request_id, "completed", {"session": _plain(value)})
+            if request.operation == "session.messages":
+                value = await asyncio.to_thread(
+                    self._sdk.get_session_messages, session_id,
+                    directory=directory, limit=limit, offset=offset,
+                )
+                return AdapterResult(request.request_id, "completed", {
+                    "session_id": session_id, "messages": [_plain(item) for item in value],
+                    "limit": limit, "offset": offset,
+                })
+            if request.operation == "session.delete":
+                await asyncio.to_thread(self._sdk.delete_session, session_id, directory=directory)
+                return AdapterResult(request.request_id, "completed", {"deleted": True, "session_id": session_id})
+            if request.operation == "session.rename":
+                title = request.payload.get("title")
+                if not isinstance(title, str) or not title.strip():
+                    raise ValueError("title must be a non-empty string")
+                await asyncio.to_thread(self._sdk.rename_session, session_id, title, directory=directory)
+                return AdapterResult(request.request_id, "completed", {"renamed": True, "session_id": session_id, "title": title.strip()})
+            if request.operation == "session.tag":
+                tag = request.payload.get("tag")
+                if tag is not None and not isinstance(tag, str):
+                    raise ValueError("tag must be a string or null")
+                await asyncio.to_thread(self._sdk.tag_session, session_id, tag, directory=directory)
+                return AdapterResult(request.request_id, "completed", {"tagged": True, "session_id": session_id, "tag": tag})
+            if request.operation == "session.subagents":
+                value = await asyncio.to_thread(self._sdk.list_subagents, session_id, directory=directory)
+                return AdapterResult(request.request_id, "completed", {"session_id": session_id, "agent_ids": list(value)})
+            agent_id = request.payload.get("agent_id")
+            if not isinstance(agent_id, str) or not agent_id:
+                raise ValueError("agent_id is required")
+            value = await asyncio.to_thread(
+                self._sdk.get_subagent_messages, session_id, agent_id,
+                directory=directory, limit=limit, offset=offset,
+            )
+            return AdapterResult(request.request_id, "completed", {
+                "session_id": session_id, "agent_id": agent_id,
+                "messages": [_plain(item) for item in value],
+                "limit": limit, "offset": offset,
+            })
         if request.operation == "session.list":
             if not self._started or self._sdk is None:
                 raise AdapterError("Claude Agent SDK adapter is not started")
