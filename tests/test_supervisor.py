@@ -194,6 +194,91 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                     await child.wait()
 
 
+    @unittest.skipUnless(os.name == "nt", "Windows Guardian Job Object behavior is Windows-only")
+    async def test_killing_guardian_terminates_child_and_descendant_tree(self):
+        import ctypes
+        import pathlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            started_file = pathlib.Path(directory) / "child-started"
+            grandchild_file = pathlib.Path(directory) / "grandchild.pid"
+            child_code = (
+                "import pathlib,subprocess,sys,time; "
+                "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+                "pathlib.Path(" + repr(str(grandchild_file)) + ").write_text(str(p.pid)); "
+                "pathlib.Path(" + repr(str(started_file)) + ").write_text('started'); "
+                "time.sleep(60)"
+            )
+            guardian = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "portable_cli_mcp.guardian",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            child_handle = None
+            grandchild_handle = None
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.TerminateProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            try:
+                assert guardian.stdin is not None and guardian.stdout is not None
+                spec = {
+                    "argv": [sys.executable, "-c", child_code],
+                    "cwd": os.getcwd(),
+                    "shutdown_grace_seconds": 0.1,
+                }
+                guardian.stdin.write((json.dumps(spec) + "\n").encode())
+                await guardian.stdin.drain()
+                ready_line = await asyncio.wait_for(guardian.stdout.readline(), timeout=10)
+                ready = json.loads(ready_line.decode("utf-8"))
+                self.assertIs(ready.get("ready"), True)
+                child_pid = int(ready["pid"])
+                for _ in range(250):
+                    if started_file.exists() and grandchild_file.exists():
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(started_file.exists(), "Guardian child did not start")
+                self.assertTrue(grandchild_file.exists(), "Guardian descendant did not start")
+                grandchild_pid = int(grandchild_file.read_text(encoding="utf-8"))
+                access = 0x00100000 | 0x0001
+                child_handle = kernel32.OpenProcess(access, False, child_pid)
+                grandchild_handle = kernel32.OpenProcess(access, False, grandchild_pid)
+                self.assertTrue(child_handle, "could not open Guardian child process")
+                self.assertTrue(grandchild_handle, "could not open Guardian descendant process")
+
+                # Abrupt termination bypasses Guardian's graceful STOP path.
+                guardian.kill()
+                await asyncio.wait_for(guardian.wait(), timeout=5)
+                child_wait = await asyncio.to_thread(
+                    kernel32.WaitForSingleObject, child_handle, 5000
+                )
+                grandchild_wait = await asyncio.to_thread(
+                    kernel32.WaitForSingleObject, grandchild_handle, 5000
+                )
+                self.assertEqual(child_wait, 0, "Guardian death did not terminate its child")
+                self.assertEqual(grandchild_wait, 0, "Guardian death did not terminate descendants")
+            finally:
+                if guardian.returncode is None:
+                    guardian.kill()
+                    await guardian.wait()
+                for handle in (child_handle, grandchild_handle):
+                    if handle:
+                        if kernel32.WaitForSingleObject(handle, 0) != 0:
+                            kernel32.TerminateProcess(handle, 1)
+                        kernel32.CloseHandle(handle)
+                if guardian.stdin is not None:
+                    guardian.stdin.close()
+                    try:
+                        await guardian.stdin.wait_closed()
+                    except (ConnectionError, OSError):
+                        pass
+
     @unittest.skipUnless(os.name == "nt", "Windows suspended process creation is Windows-only")
     async def test_windows_worker_is_suspended_until_job_assignment(self):
         import pathlib
