@@ -100,6 +100,28 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(opened["stream_id"], self.server._streams)
         self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
 
+    async def test_active_empty_polls_renew_stream_lease(self):
+        opened = await self.proxy._call(
+            "adapter.stream.open",
+            {"request": {
+                "request_id": "active-poll", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": None, "idempotency_key": None,
+                "timeout_seconds": None,
+            }},
+        )
+        stream_id = opened["stream_id"]
+        stream = self.server._streams[stream_id]
+        stream.queue = asyncio.Queue()
+        for _ in range(4):
+            self.assertEqual(
+                await self.server._stream_next({"stream_id": stream_id}),
+                {"pending": True},
+            )
+            await asyncio.sleep(0.35)
+            self.assertIn(stream_id, self.server._streams)
+        await self.server._stream_close({"stream_id": stream_id})
+        self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
+
     async def test_cancel_is_forwarded(self):
         self.assertTrue(await self.proxy.cancel("req-3"))
         self.assertEqual(self.adapter.cancelled, ["req-3"])

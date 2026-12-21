@@ -210,11 +210,15 @@ class AdapterWorkerRPCServer:
         if stream is None:
             raise IPCError("unknown stream")
         stream.touched_at = time.monotonic()
+        poll_timeout = min(15.0, max(0.1, self.stream_idle_timeout / 2))
         try:
-            value = await asyncio.wait_for(stream.queue.get(), timeout=15.0)
+            value = await asyncio.wait_for(stream.queue.get(), timeout=poll_timeout)
         except TimeoutError:
             if self._streams.get(stream_id) is not stream:
                 raise IPCError("stream expired or closed")
+            # An active consumer renews its lease on each empty long-poll;
+            # only abandoned streams are reclaimed by the lease sweeper.
+            stream.touched_at = time.monotonic()
             return {"pending": True}
         if self._streams.get(stream_id) is not stream:
             raise IPCError("stream expired or closed")
