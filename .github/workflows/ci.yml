@@ -51,6 +51,7 @@ jobs:
           npx --yes @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:8765/mcp --scenario tools-list --spec-version 2026-07-28
           npx --yes @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:8765/mcp --scenario tools-call-simple-text --spec-version 2026-07-28
           npx --yes @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:8765/mcp --scenario tools-call-with-progress --spec-version 2026-07-28
+          npx --yes @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:8765/mcp --scenario http-custom-header-server-validation --spec-version 2026-07-28
       - name: Run MCP 2025-11-25 stateful compatibility conformance
         run: |
           npx --yes @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:8765/mcp --scenario server-initialize --spec-version 2025-11-25

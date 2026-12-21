@@ -27,6 +27,18 @@ class ConformanceGateway:
                 "description": "Emit progress before returning a text result.",
                 "inputSchema": schema,
             },
+            {
+                "name": "test_custom_header",
+                "description": "Validate a mirrored region header.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "region": {"type": "string", "x-mcp-header": "Region"},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["region", "text"],
+                },
+            },
         ]
 
     async def call_tool(

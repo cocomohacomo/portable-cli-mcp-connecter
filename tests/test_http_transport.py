@@ -21,7 +21,18 @@ class FakeGateway:
         self.bridge = FakeBridge()
 
     def list_tools(self, _token):
-        return []
+        return [{
+            "name": "demo__session__send",
+            "description": "Fake tool for HTTP transport tests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "region": {"type": "string", "x-mcp-header": "Region"},
+                },
+                "required": ["prompt"],
+            },
+        }]
 
     async def call_tool(self, _token, _provider, _capability, arguments, **kwargs):
         if arguments.get("request_id") == "cancel-http":
@@ -158,6 +169,55 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+
+    async def test_2026_custom_parameter_header_requires_matching_body_value(self):
+        body = {
+            "jsonrpc": "2.0", "id": "param-header", "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"prompt": "hello", "region": "東京"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        }
+        async def send(header_value):
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            raw = json.dumps(body, ensure_ascii=False).encode()
+            header = "" if header_value is None else f"Mcp-Param-Region: {header_value}\r\n"
+            writer.write((
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+                "Accept: application/json, text/event-stream\r\n"
+                "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+                "Mcp-Name: demo__session__send\r\n"
+                + header
+                + f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+            ).encode() + raw)
+            await writer.drain()
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            headers = {}
+            for line in head.decode("latin-1").split("\r\n")[1:]:
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    headers[key.lower()] = value.strip()
+            payload = await reader.readexactly(int(headers["content-length"]))
+            writer.close()
+            await writer.wait_closed()
+            return int(head.split(b" ", 2)[1]), json.loads(payload)
+
+        missing_status, missing = await send(None)
+        self.assertEqual(missing_status, 400)
+        self.assertEqual(missing["error"]["code"], -32020)
+        mismatch_status, mismatch = await send("us-west1")
+        self.assertEqual(mismatch_status, 400)
+        self.assertEqual(mismatch["error"]["code"], -32020)
+        encoded_status, encoded = await send("=?base64?5p2x5Lqs?=")
+        self.assertEqual(encoded_status, 200)
+        self.assertIn("result", encoded)
 
     async def test_2026_subscriptions_listen_acknowledges_supported_subset(self):
         body = {
