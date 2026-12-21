@@ -526,6 +526,12 @@ class MCPStreamableHTTPServer:
                         payload = await task
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "result": _mcp_tool_result(payload, server_meta, modern=True)}
+                    except (ValueError, TypeError) as exc:
+                        response = {"jsonrpc": "2.0", "id": rpc_id,
+                            "error": {"code": -32602, "message": str(exc)[:300]}}
+                    except GatewayAuthorizationError:
+                        response = {"jsonrpc": "2.0", "id": rpc_id,
+                            "error": {"code": -32601, "message": "tool not found"}}
                     except Exception:
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "error": {"code": -32603, "message": "tool execution failed"}}
@@ -546,8 +552,18 @@ class MCPStreamableHTTPServer:
                 return
             try:
                 payload = await task
+            except (ValueError, TypeError) as exc:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": str(exc)[:300]}},
+                    {"MCP-Protocol-Version": "2026-07-28"})
+                return
+            except GatewayAuthorizationError:
+                await self._response(writer, 403, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32601, "message": "tool not found"}},
+                    {"MCP-Protocol-Version": "2026-07-28"})
+                return
             except Exception:
-                await self._response(writer, 200, {"jsonrpc": "2.0", "id": rpc_id,
+                await self._response(writer, 500, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32603, "message": "tool execution failed"}},
                     {"MCP-Protocol-Version": "2026-07-28"})
                 return
