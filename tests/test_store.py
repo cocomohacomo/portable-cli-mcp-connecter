@@ -70,6 +70,16 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_run(run["run_id"])["state"], "unknown")
 
 
+
+    def test_worker_exit_marks_only_affected_provider_unknown(self):
+        claude, _ = self.store.create_run("req-worker-claude", "claude", {})
+        agy, _ = self.store.create_run("req-worker-agy", "antigravity", {})
+        self.store.transition(claude["run_id"], "persisted")
+        self.store.transition(agy["run_id"], "persisted")
+        self.assertEqual(self.store.mark_provider_interrupted_unknown("claude"), 1)
+        self.assertEqual(self.store.get_run(claude["run_id"])["state"], "unknown")
+        self.assertEqual(self.store.get_run(agy["run_id"])["state"], "persisted")
+
     def test_capability_manifest_persistence_is_idempotent_and_tracks_diffs(self):
         first = {
             "provider_id": "claude",
