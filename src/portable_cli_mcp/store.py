@@ -22,6 +22,8 @@ from typing import Any
 
 
 SCHEMA_VERSION = 1
+MAX_REQUEST_BYTES = 2_000_000
+MAX_EVENT_BYTES = 1_000_000
 ACTIVE_STATES = ("accepted", "persisted", "starting", "running", "awaiting_approval", "cancelling")
 TERMINAL_STATES = ("succeeded", "failed", "cancelled", "unknown")
 ALLOWED_TRANSITIONS = {
@@ -141,7 +143,10 @@ class StateStore:
             raise ValueError("request_id must contain 1..200 characters")
         if not provider or len(provider) > 80:
             raise ValueError("provider must contain 1..80 characters")
-        digest = hashlib.sha256(self._json(payload).encode("utf-8")).hexdigest()
+        serialized_payload = self._json(payload).encode("utf-8")
+        if len(serialized_payload) > MAX_REQUEST_BYTES:
+            raise ValueError("request payload exceeds the configured safety limit")
+        digest = hashlib.sha256(serialized_payload).hexdigest()
         now, run_id = utc_now(), str(uuid.uuid4())
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -222,7 +227,11 @@ class StateStore:
                 "SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE run_id=?", (run_id,)
             ).fetchone()[0]
             safe_payload = redact_sensitive(payload)
-            row = (event_id, run_id, sequence, event_type, utc_now(), self._json(safe_payload))
+            serialized_payload = self._json(safe_payload)
+            if len(serialized_payload.encode("utf-8")) > MAX_EVENT_BYTES:
+                db.rollback()
+                raise ValueError("event payload exceeds the configured safety limit")
+            row = (event_id, run_id, sequence, event_type, utc_now(), serialized_payload)
             db.execute(
                 "INSERT INTO events(event_id,run_id,sequence,event_type,created_at,payload_json) "
                 "VALUES(?,?,?,?,?,?)", row
