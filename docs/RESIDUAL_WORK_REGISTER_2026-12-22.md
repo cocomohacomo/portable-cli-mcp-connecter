@@ -38,8 +38,7 @@ Runtime observes each new readiness identity, drains and removes the old proxy,
 marks only that provider's active ledger runs UNKNOWN, and attaches a new
 identity-pinned proxy. It never replays an interrupted request. A generation is
 attempted only once; failed attachment remains fail-closed until a new generation
-is observed. Windows
-process-tree cleanup remains best-effort pending Job Objects. A regression test
+is observed. Windows process-tree cleanup now uses a kill-on-close Job Object. Guardian assigns each worker immediately after process creation; assignment failure aborts startup. The OS closes the Job handle if Guardian exits, terminating assigned descendants. A narrow spawn-to-assignment race remains because asyncio does not create the child suspended. A regression test
 forces 2 MB of post-readiness stdout and verifies that the worker receives EOF
 and exits without Guardian having to kill it.
 
@@ -78,7 +77,7 @@ and exits without Guardian having to kill it.
 | P0 | Worker IPC | Implement supervisor-side worker proxy for invoke, stream, cancel, health, shutdown | Contract tests against a fake worker |
 | P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
 | P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
-| P0 | Lifecycle | Ensure Guardian reaps the full process tree on all supported OSes | Windows Job Object + POSIX process-group tests |
+| P0 | Lifecycle | Verify Windows Job Object descendant cleanup and POSIX process-group cleanup under abrupt Guardian termination | Windows descendant fault-injection + POSIX process-group tests |
 | P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and HTTP disconnect/cancellation fault injection | official protocol conformance suite + disconnect fault injection |
 | P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
 | P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
@@ -129,7 +128,7 @@ and exits without Guardian having to kill it.
 
 ### Batch D: release hardening
 
-1. Windows Job Objects and POSIX process-group cleanup.
+1. [implemented; CI validation pending] Windows kill-on-close Job Objects, plus POSIX process-group cleanup regression coverage.
 2. Cross-process health and heartbeat.
 3. Credential lifecycle and encrypted vault for officially supported credential
    types only. Never scrape OS keychains or copy raw keychain secrets.
@@ -161,3 +160,12 @@ replay-window expiry. Bridge tests verify worker IPC failure becomes UNKNOWN;
 gateway tests verify provider stream notifications and terminal state publication. Native-provider fake tests cover Claude session helpers and negotiated Antigravity session lifecycle methods. Runtime/provider live-start tests still require installed Claude SDK
 or an authenticated Antigravity CLI. Current branch CI must complete before this
 batch is marked validated. Do not merge this branch until all required CI jobs pass and the remaining integration boundaries are accurately represented in docs.
+
+
+## Windows process-tree hardening batch
+
+- Guardian creates a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigns the worker process, and retains the handle for the worker lifetime.
+- If Guardian exits unexpectedly, Windows closes the handle and terminates assigned descendants. If Job creation or assignment fails, startup aborts instead of silently degrading.
+- Assignment occurs immediately after process creation. A narrow race remains before assignment; eliminating it requires a suspended process-creation path and is tracked for follow-up.
+- POSIX continues to use a new session/process group and TERM-to-KILL escalation.
+- Windows descendant-kill fault injection remains an acceptance test; CI compilation/import coverage is not equivalent to proving descendant cleanup.
