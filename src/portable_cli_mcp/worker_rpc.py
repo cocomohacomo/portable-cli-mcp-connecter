@@ -29,15 +29,15 @@ def _request_timeout_seconds(request: AdapterRequest) -> float | None:
     budgets: list[float] = []
     if request.timeout_seconds is not None:
         timeout = request.timeout_seconds
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-            or timeout > 3600
-        ):
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise ValueError("request timeout_seconds must be finite and between 0 and 3600")
-        budgets.append(float(timeout))
+        try:
+            timeout_value = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0 or timeout_value > 3600:
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600")
+        budgets.append(timeout_value)
     if request.deadline is not None:
         if not isinstance(request.deadline, str):
             raise ValueError("request deadline must be an ISO-8601 string")

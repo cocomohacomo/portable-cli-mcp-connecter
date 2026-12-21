@@ -136,7 +136,7 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
 
     async def test_timeout_seconds_rejects_non_finite_and_invalid_values(self):
-        for value in (float("nan"), float("inf"), -1, 3601):
+        for value in (float("nan"), float("inf"), -1, 3601, 10**1000):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     await self.server._invoke({"request": {
