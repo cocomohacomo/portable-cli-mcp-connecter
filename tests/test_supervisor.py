@@ -132,5 +132,48 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 child.kill()
                 child.wait()
 
+
+    @unittest.skipUnless(os.name == "nt", "Windows suspended process creation is Windows-only")
+    async def test_windows_worker_is_suspended_until_job_assignment(self):
+        import pathlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = pathlib.Path(directory) / "started"
+            code = (
+                "import pathlib,time; pathlib.Path(" + repr(str(marker)) +
+                ").write_text('started'); time.sleep(30)"
+            )
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", code,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_SUSPENDED
+                ),
+            )
+            job = None
+            try:
+                await asyncio.sleep(0.2)
+                self.assertFalse(marker.exists(), "suspended process executed before Job assignment")
+                job = _create_windows_kill_job(child.pid)
+                _resume_windows_primary_thread(child.pid)
+                for _ in range(50):
+                    if marker.exists():
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(marker.exists(), "primary thread did not resume after Job assignment")
+                _close_windows_job(job)
+                job = None
+                await asyncio.wait_for(child.wait(), timeout=5)
+                self.assertIsNotNone(child.returncode)
+            finally:
+                if job is not None:
+                    _close_windows_job(job)
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+
 if __name__ == "__main__":
     unittest.main()
