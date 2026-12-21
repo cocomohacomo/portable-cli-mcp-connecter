@@ -29,7 +29,10 @@ def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: di
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:16]
     token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
-    return f"mcp-{token_fingerprint}-{rpc_id}-{fingerprint}"[:200]
+    rpc_fingerprint = hashlib.sha256(json.dumps(
+        rpc_id, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()[:12]
+    return f"mcp-{token_fingerprint}-{rpc_fingerprint}-{fingerprint}"
 
 
 def _mcp_tool_result(
