@@ -1,6 +1,28 @@
 # Implementation Batch 2026-12-22
 
-## Scope completed in this batch
+## Follow-on batch: provider event streaming and worker recovery
+
+### Implemented in the current PR branch
+
+- MCP sessions now own independent bounded SSE event buffers and event ID cursors (512 events per session).
+- SSE publication requires a currently valid bearer token and an active MCP session; replay is isolated by session.
+- Open SSE streams terminate after token revocation or session deletion.
+- MCP `tools/call` with the standard `_meta.progressToken` publishes progress and terminal notifications while retaining the ordinary invoke/result behavior.
+- Native provider streaming is an explicit opt-in via `_meta.portable-cli-mcp.stream: true`; SessionEventBridge persists each provider event before publishing `notifications/message` and `notifications/progress`.
+- Duplicate stream requests do not republish historical events.
+- SSE observer failures do not abort an active provider operation.
+- Worker IPC failures now transition the run to UNKNOWN rather than FAILED when the remote outcome may be uncertain.
+- Provider Workers have a bounded three-restart budget. Runtime observes the new WorkerIdentity, drains/removes the previous proxy, marks interrupted provider runs UNKNOWN, and attaches a new generation-pinned proxy without replay.
+- Added tests for gateway streaming, normal progress semantics, per-session SSE isolation, HTTP progress delivery, Worker IPC UNKNOWN outcomes, and generation-pinned reattachment.
+
+### Explicitly not complete
+
+- HTTP GET observer disconnect is not yet propagated into provider cancellation. Cancellation remains UNKNOWN unless the native adapter confirms it.
+- Official MCP Streamable HTTP conformance suite and full hostile-input coverage remain pending.
+- Windows Job Objects, live authenticated Claude/Antigravity provider tests, and complete feature parity remain pending.
+- Current CI for the latest branch head must complete before this batch is considered validated.
+
+## Historical initial implementation batch
 
 This batch advances the second implementation stage from a registry-only contract to a durable execution boundary.
 
