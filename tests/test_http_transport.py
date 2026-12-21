@@ -38,6 +38,13 @@ class FakeGateway:
         if arguments.get("request_id") == "cancel-http":
             self.started.set()
             await self.release.wait()
+        if arguments.get("request_id") == "close-block":
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.shutdown_cancelled.set()
+                raise
             return {"ok": True}
         publisher = kwargs.get("event_publisher")
         if publisher is not None:
@@ -422,6 +429,39 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+
+    async def test_server_shutdown_cancels_active_modern_provider_call(self):
+        body = {
+            "jsonrpc": "2.0", "id": "shutdown-call", "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"request_id": "close-block", "arguments": {}},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "progressToken": "shutdown-progress",
+                },
+            },
+        }
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+            "Mcp-Name: demo__session__send\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: keep-alive\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        await asyncio.wait_for(self.server.gateway.started.wait(), 3)
+        await self.server.close()
+        self.assertTrue(self.server.gateway.shutdown_cancelled.is_set())
+        writer.close()
+        await writer.wait_closed()
 
     async def test_2026_sse_disconnect_requests_provider_cancellation(self):
         body = {
