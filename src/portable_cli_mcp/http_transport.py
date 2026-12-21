@@ -637,6 +637,7 @@ class MCPStreamableHTTPServer:
             # This gateway does not currently emit list-change or resource-change
             # notifications, so acknowledge an empty supported subset.
             accepted: dict[str, Any] = {}
+            subscription_id = secrets.token_urlsafe(18)
             current = asyncio.current_task()
             if current is not None:
                 self._subscription_tasks.add(current)
@@ -655,7 +656,7 @@ class MCPStreamableHTTPServer:
                     "jsonrpc": "2.0",
                     "method": "notifications/subscriptions/acknowledged",
                     "params": {
-                        "_meta": {"io.modelcontextprotocol/subscriptionId": rpc_id},
+                        "_meta": {"io.modelcontextprotocol/subscriptionId": subscription_id},
                         "notifications": accepted,
                     },
                 }
@@ -675,7 +676,7 @@ class MCPStreamableHTTPServer:
                             "resultType": "complete",
                             "_meta": {
                                 **server_meta,
-                                "io.modelcontextprotocol/subscriptionId": rpc_id,
+                                "io.modelcontextprotocol/subscriptionId": subscription_id,
                             },
                         },
                     }
