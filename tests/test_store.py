@@ -69,6 +69,41 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.mark_interrupted_unknown(), 1)
         self.assertEqual(self.store.get_run(run["run_id"])["state"], "unknown")
 
+
+    def test_capability_manifest_persistence_is_idempotent_and_tracks_diffs(self):
+        first = {
+            "provider_id": "claude",
+            "provider_version": "2.0",
+            "adapter_version": "0.1",
+            "primary_interface": "agent-sdk",
+            "detected_at": "2026-12-22T00:00:00+00:00",
+            "diagnostics": [],
+            "capabilities": [
+                {"id": "session.send", "title": "Send", "status": "available",
+                 "interface": "agent-sdk", "input_schema": {}, "output_schema": {},
+                 "limitations": [], "evidence": []}
+            ],
+        }
+        saved = self.store.save_capability_manifest(first)
+        self.assertTrue(saved["changed"])
+        second = dict(first, detected_at="2026-12-22T00:01:00+00:00")
+        unchanged = self.store.save_capability_manifest(second)
+        self.assertFalse(unchanged["changed"])
+        changed = dict(second, provider_version="2.1", capabilities=[
+            dict(first["capabilities"][0], status="partial"),
+            {"id": "session.fork", "title": "Fork", "status": "unknown",
+             "interface": "agent-sdk", "input_schema": {}, "output_schema": {},
+             "limitations": [], "evidence": []},
+        ])
+        diff = self.store.save_capability_manifest(changed)
+        self.assertTrue(diff["changed"])
+        self.assertEqual(diff["changes"]["added"], ["session.fork"])
+        self.assertEqual(diff["changes"]["modified"], ["session.send"])
+        self.assertTrue(diff["changes"]["provider_version_changed"])
+        latest = self.store.get_capability_manifest("claude")
+        self.assertEqual(latest["snapshot"]["provider_version"], "2.1")
+        self.assertEqual(len(self.store.list_capability_history("claude")), 2)
+
     def test_integrity_and_backup(self):
         run, _ = self.store.create_run("req-5", "claude", {})
         self.assertEqual(self.store.integrity_check(), ["ok"])
