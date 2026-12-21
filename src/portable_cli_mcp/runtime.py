@@ -57,6 +57,7 @@ class Runtime:
                     "provider_id": provider_id,
                     "options": dict(worker_config.get("options", {})),
                     "ipc_secret": secret,
+                    "approval_db_path": str(self.data_dir / "security.sqlite3"),
                 },
             ))
         self.supervisor = Supervisor(
