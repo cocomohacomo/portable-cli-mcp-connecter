@@ -420,12 +420,12 @@ class MCPStreamableHTTPServer:
         params = message.get("params", {})
         if not isinstance(params, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32600, "message": "params must be an object"}})
+                "error": {"code": -32602, "message": "params must be an object"}})
             return
         meta = params.get("_meta", {})
         if not isinstance(meta, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32600, "message": "params._meta must be an object"}})
+                "error": {"code": -32602, "message": "params._meta must be an object"}})
             return
         protocol_version = meta.get("io.modelcontextprotocol/protocolVersion")
         if headers.get("mcp-protocol-version") != protocol_version:
@@ -651,7 +651,9 @@ class MCPStreamableHTTPServer:
             progress_token = meta.get("progressToken")
             log_level = meta.get("io.modelcontextprotocol/logLevel")
             valid_log_levels = {"debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"}
-            if log_level is not None and log_level not in valid_log_levels:
+            if log_level is not None and (
+                not isinstance(log_level, str) or log_level not in valid_log_levels
+            ):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "invalid logLevel"}})
                 return
@@ -915,6 +917,9 @@ class MCPStreamableHTTPServer:
                         "error": {"code": -32700, "message": "Parse error"}})
                 else:
                     await self._response(writer, 400, {"error": "invalid JSON"})
+                return
+            if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and "id" not in message and not headers.get("mcp-session-id"):
+                await self._response(writer, 202)
                 return
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                 if modern_transport:
