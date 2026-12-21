@@ -28,6 +28,11 @@ class ConformanceGateway:
                 "inputSchema": schema,
             },
             {
+                "name": "test_logging_tool",
+                "description": "Emit a log notification when requested.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
                 "name": "test_custom_header",
                 "description": "Validate a mirrored region header.",
                 "inputSchema": {
@@ -55,6 +60,12 @@ class ConformanceGateway:
                     "progress": 1,
                     "total": 1,
                 },
+            })
+        if _capability == "test_logging_tool" and publisher is not None:
+            await publisher({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {"level": "info", "logger": "conformance", "data": "test log"},
             })
         raw = arguments.get("arguments", {})
         return {
