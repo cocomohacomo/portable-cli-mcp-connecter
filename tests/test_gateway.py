@@ -96,7 +96,7 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.gateway.call_tool(
             "valid", "demo", "session.send",
             {"request_id": "g-stream", "arguments": {"prompt": "hello"}},
-            progress_token="progress-1",
+            progress_token="progress-1", stream=True,
             event_publisher=publish,
         )
         self.assertFalse(result["duplicate"])
@@ -121,6 +121,26 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(notifications[-1]["params"]["data"]["state"], "succeeded")
 
+
+    async def test_progress_token_alone_preserves_normal_tool_result(self):
+        notifications = []
+
+        async def publish(message):
+            notifications.append(message)
+
+        result = await self.gateway.call_tool(
+            "valid", "demo", "session.send",
+            {"request_id": "g-progress-normal", "arguments": {"prompt": "hello"}},
+            progress_token="normal-progress",
+            event_publisher=publish,
+        )
+        self.assertEqual(result["result"]["payload"], {"accepted": True})
+        self.assertEqual(result["run"]["state"], "succeeded")
+        self.assertEqual(
+            [item["method"] for item in notifications],
+            ["notifications/message", "notifications/progress"],
+        )
+
     async def test_duplicate_stream_does_not_republish_historical_events(self):
         notifications = []
 
@@ -130,12 +150,12 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         arguments = {"request_id": "g-stream-duplicate", "arguments": {"prompt": "hello"}}
         await self.gateway.call_tool(
             "valid", "demo", "session.send", arguments,
-            progress_token=1, event_publisher=publish,
+            progress_token=1, stream=True, event_publisher=publish,
         )
         first_count = len(notifications)
         duplicate = await self.gateway.call_tool(
             "valid", "demo", "session.send", arguments,
-            progress_token=2, event_publisher=publish,
+            progress_token=2, stream=True, event_publisher=publish,
         )
         self.assertTrue(duplicate["duplicate"])
         self.assertEqual(len(notifications), first_count)
