@@ -315,6 +315,23 @@ class StateStore:
             count += 1
         return count
 
+
+    def mark_provider_interrupted_unknown(self, provider: str) -> int:
+        """Mark only one crashed provider's uncertain in-flight runs UNKNOWN."""
+        if not provider or len(provider) > 80:
+            raise ValueError("provider must contain 1..80 characters")
+        placeholders = ",".join("?" for _ in ACTIVE_STATES)
+        with self._lock, self._connection() as db:
+            rows = db.execute(
+                f"SELECT run_id FROM runs WHERE provider=? AND state IN ({placeholders})",
+                (provider, *ACTIVE_STATES),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            self.transition(row["run_id"], "unknown", error_code="worker_exited")
+            count += 1
+        return count
+
     def save_capability_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Persist a sanitized capability snapshot and its versioned diff atomically."""
         required = ("provider_id", "provider_version", "adapter_version", "detected_at", "capabilities")
