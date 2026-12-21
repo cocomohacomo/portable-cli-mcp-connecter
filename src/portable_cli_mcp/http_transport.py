@@ -137,6 +137,8 @@ class MCPStreamableHTTPServer:
                         else:
                             events = self._events.get(session_id, ())
                             pending = [(event_id, message) for event_id, message in events if event_id > cursor]
+                if not self.token_validator(token) or self._sessions.get(session_id) != token_digest:
+                    return
                 if not pending:
                     writer.write(b": keep-alive\n\n")
                     await writer.drain()
