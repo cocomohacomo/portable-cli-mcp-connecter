@@ -49,6 +49,28 @@ class SecurityBrokerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IPCServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_close_cancels_inflight_handler(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def blocked(_params):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        server = AuthenticatedIPCServer({"blocked": blocked}, "z" * 48)
+        port = await server.start()
+        client = AuthenticatedIPCClient("127.0.0.1", port, "z" * 48, timeout=5)
+        request = asyncio.create_task(client.call("blocked", {}))
+        await asyncio.wait_for(started.wait(), 2)
+        await server.close()
+        self.assertTrue(cancelled.is_set())
+        with self.assertRaises((IPCError, ConnectionError, OSError)):
+            await request
+
     async def test_authenticated_loopback_rpc(self):
         server = AuthenticatedIPCServer({"echo": lambda p: asyncio.sleep(0, result=p)},
                                         "x" * 48)

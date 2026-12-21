@@ -17,6 +17,8 @@ class FakeAdapter:
         self.closed = False
         self.cancelled = []
         self.delay = 0.0
+        self.stream_started = asyncio.Event()
+        self.stream_cancelled = asyncio.Event()
 
     async def detect_capabilities(self):
         return ProviderCapabilities(
@@ -37,13 +39,18 @@ class FakeAdapter:
         return AdapterResult(request.request_id, "succeeded", {"echo": request.payload})
 
     async def stream(self, request):
-        for sequence in range(3):
-            if self.delay:
-                await asyncio.sleep(self.delay)
-            yield AdapterEvent(
-                event_id=f"event-{sequence}", sequence=sequence,
-                event_type="test.delta", payload={"value": sequence},
-            )
+        self.stream_started.set()
+        try:
+            for sequence in range(3):
+                if self.delay:
+                    await asyncio.sleep(self.delay)
+                yield AdapterEvent(
+                    event_id=f"event-{sequence}", sequence=sequence,
+                    event_type="test.delta", payload={"value": sequence},
+                )
+        except asyncio.CancelledError:
+            self.stream_cancelled.set()
+            raise
 
     async def cancel(self, request_id):
         self.cancelled.append(request_id)
@@ -84,6 +91,33 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
                 "session_id": None, "deadline": expired, "idempotency_key": None,
                 "timeout_seconds": None,
             }})
+
+    async def test_parent_eof_shutdown_cleans_active_streams_and_adapter(self):
+        self.adapter.delay = 30.0
+        opened = await self.proxy._call(
+            "adapter.stream.open",
+            {"request": {
+                "request_id": "parent-eof", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": None, "idempotency_key": None,
+                "timeout_seconds": None,
+            }},
+        )
+        await asyncio.wait_for(self.adapter.stream_started.wait(), 2)
+        await self.server.close()
+        self.assertTrue(self.adapter.stream_cancelled.is_set())
+        self.assertTrue(self.adapter.closed)
+        self.assertEqual(self.server._streams, {})
+        self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
+
+    async def test_timeout_seconds_rejects_non_finite_and_invalid_values(self):
+        for value in (True, float("nan"), float("inf"), -1, 3601):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    await self.server._invoke({"request": {
+                        "request_id": "invalid-timeout", "operation": "echo", "payload": {},
+                        "session_id": None, "deadline": None, "idempotency_key": None,
+                        "timeout_seconds": value,
+                    }})
 
     async def test_invoke_and_health_cross_worker_boundary(self):
         request = AdapterRequest("req-1", "echo", {"message": "hello"})

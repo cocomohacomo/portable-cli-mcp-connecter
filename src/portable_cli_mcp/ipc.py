@@ -72,6 +72,7 @@ class AuthenticatedIPCServer:
         self.max_message_bytes = max_message_bytes
         self._slots = asyncio.Semaphore(max_connections)
         self._writers: set[asyncio.StreamWriter] = set()
+        self._client_tasks: set[asyncio.Task] = set()
         self.server: asyncio.AbstractServer | None = None
 
     async def start(self) -> int:
@@ -84,9 +85,12 @@ class AuthenticatedIPCServer:
         return int(self.server.sockets[0].getsockname()[1])
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        async with self._slots:
-            self._writers.add(writer)
-            try:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._client_tasks.add(current_task)
+        try:
+            async with self._slots:
+                self._writers.add(writer)
                 while True:
                     try:
                         line = await reader.readline()
@@ -128,15 +132,17 @@ class AuthenticatedIPCServer:
                         }
                     writer.write(_encode_frame(response, self.max_message_bytes))
                     await writer.drain()
-            except (IPCError, ConnectionError, asyncio.CancelledError):
+        except (IPCError, ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
                 pass
-            finally:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except (ConnectionError, OSError):
-                    pass
-                self._writers.discard(writer)
+            self._writers.discard(writer)
+            if current_task is not None:
+                self._client_tasks.discard(current_task)
 
     async def close(self) -> None:
         if self.server is not None:
@@ -146,9 +152,18 @@ class AuthenticatedIPCServer:
         writers = tuple(self._writers)
         for writer in writers:
             writer.close()
+        current_task = asyncio.current_task()
+        client_tasks = tuple(
+            task for task in self._client_tasks if task is not current_task and not task.done()
+        )
+        for task in client_tasks:
+            task.cancel()
+        if client_tasks:
+            await asyncio.gather(*client_tasks, return_exceptions=True)
         if writers:
             await asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True)
         self._writers.clear()
+        self._client_tasks.clear()
 
 
 class AuthenticatedIPCClient:

@@ -10,6 +10,7 @@ import asyncio
 import os
 import secrets
 import time
+import math
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass
 from typing import Any, AsyncIterator
@@ -27,7 +28,16 @@ def _request_timeout_seconds(request: AdapterRequest) -> float | None:
     """Return the tightest monotonic budget implied by timeout and UTC deadline."""
     budgets: list[float] = []
     if request.timeout_seconds is not None:
-        budgets.append(float(request.timeout_seconds))
+        timeout = request.timeout_seconds
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+            or timeout > 3600
+        ):
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600")
+        budgets.append(float(timeout))
     if request.deadline is not None:
         if not isinstance(request.deadline, str):
             raise ValueError("request deadline must be an ISO-8601 string")
@@ -282,9 +292,9 @@ class AdapterWorkerRPCServer:
                 self._lease_task.cancel()
                 await asyncio.gather(self._lease_task, return_exceptions=True)
                 self._lease_task = None
-            await self._close_adapter({})
-        finally:
             await self._server.close()
+        finally:
+            await self._close_adapter({})
 
 
 class AdapterWorkerRPCProxy:
