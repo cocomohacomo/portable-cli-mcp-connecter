@@ -9,6 +9,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import ipaddress
 import json
 import secrets
 from collections import deque
@@ -31,6 +32,7 @@ class MCPStreamableHTTPServer:
         port: int = 8765,
         max_body_bytes: int = 1_000_000,
         token_validator: Callable[[str], bool] | None = None,
+        allow_anonymous_loopback: bool = False,
     ) -> None:
         if host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("MCP HTTP must bind to loopback; remote access requires a secured tunnel")
@@ -41,6 +43,7 @@ class MCPStreamableHTTPServer:
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
         self.token_validator = token_validator or (lambda _token: False)
+        self.allow_anonymous_loopback = bool(allow_anonymous_loopback)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
         self._session_protocol_versions: dict[str, str] = {}
@@ -430,14 +433,25 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 404, {"error": "not found"})
                 return
             auth = headers.get("authorization", "")
+            anonymous_loopback = False
             if not auth.startswith("Bearer "):
-                await self._response(
-                    writer, 401, {"error": "bearer token required"},
-                    {"WWW-Authenticate": "Bearer"},
-                )
-                return
-            token = auth[7:].strip()
-            if not self.token_validator(token):
+                peer = writer.get_extra_info("peername")
+                peer_host = peer[0] if isinstance(peer, tuple) and peer else ""
+                try:
+                    peer_is_loopback = ipaddress.ip_address(peer_host).is_loopback
+                except ValueError:
+                    peer_is_loopback = False
+                if not self.allow_anonymous_loopback or not peer_is_loopback:
+                    await self._response(
+                        writer, 401, {"error": "bearer token required"},
+                        {"WWW-Authenticate": "Bearer"},
+                    )
+                    return
+                token = "__anonymous_loopback__"
+                anonymous_loopback = True
+            else:
+                token = auth[7:].strip()
+            if not anonymous_loopback and not self.token_validator(token):
                 await self._response(
                     writer, 401, {"error": "invalid or expired bearer token"},
                     {"WWW-Authenticate": "Bearer"},
