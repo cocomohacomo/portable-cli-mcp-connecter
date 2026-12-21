@@ -136,6 +136,35 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled["state"], "unknown")
         self.assertEqual(cancelled["error_code"], "cancellation_unconfirmed")
 
+
+    async def test_confirmed_cancel_wins_race_with_late_provider_result(self):
+        await self.host.close()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingAdapter(FakeAdapter):
+            async def invoke(self, request):
+                started.set()
+                await release.wait()
+                return await super().invoke(request)
+
+            async def cancel(self, request_id):
+                release.set()
+                return True
+
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(BlockingAdapter())
+        self.bridge = SessionEventBridge(self.store, self.host)
+        request = AdapterRequest("req-cancel-race", "session.send", {})
+        execution = asyncio.create_task(self.bridge.execute("fake", request))
+        await started.wait()
+        cancelled = await self.bridge.cancel("fake", "req-cancel-race")
+        final, result, created = await execution
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(final["state"], "cancelled")
+        self.assertIsNotNone(result)
+        self.assertTrue(created)
+
     def _run_id(self, request_id):
         with self.store._connection() as db:
             row = db.execute("SELECT run_id FROM runs WHERE request_id=?", (request_id,)).fetchone()
