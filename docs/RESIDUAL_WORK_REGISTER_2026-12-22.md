@@ -4,17 +4,26 @@ This register separates code that exists from integration and validation that
 has not been completed. A protocol primitive is not evidence that a running
 provider worker is connected or production-ready.
 
-## Implemented in this batch
+## Implemented in prior and current batches
 
 - Added `worker_protocol.py`: versioned worker identity and message envelopes.
 - Added generation fencing so a response from a replaced worker is rejected.
 - Added duplicate terminal-response suppression and contiguous stream sequence
   validation.
-- Added focused unit tests for round trips, stale generations, duplicate
-  terminal messages, stream ordering, and unsupported message kinds.
+- Added focused tests for round trips, stale generations, duplicate terminal
+  messages, stream ordering, and unsupported message kinds.
+- Added `worker_rpc.py`: authenticated RPC wrapper around a native adapter.
+- Added a parent-side proxy for capability discovery, invoke, stream, cancel,
+  health, and close.
+- Stream events are delivered through bounded pull queues; idle polling is
+  bounded so abandoned clients do not pin server handlers indefinitely.
+- Added fake-provider integration tests for invoke, stream ordering, health,
+  and cancellation.
 
-These changes define a protocol contract only. They do not yet launch a worker,
-open an IPC channel, or route provider calls.
+The RPC service can be started around an already-constructed adapter, and the
+proxy can call it across the authenticated loopback IPC boundary. It is not yet
+launched automatically by Guardian/Supervisor or configured by Runtime. The
+process lifecycle and provider adapter construction are still separate tasks.
 
 ## Residual work register
 
@@ -44,12 +53,13 @@ open an IPC channel, or route provider calls.
 
 1. Define worker launch configuration and ephemeral IPC secret handoff.
 2. Start the provider worker under Guardian and verify its hello/ready handshake.
-3. Add a proxy implementing the NativeAdapter contract over IPC.
-4. Route invoke, stream, cancel, health and close through that proxy.
-5. Apply deadlines, bounded concurrency, backpressure, and request correlation.
-6. Mark all in-flight requests UNKNOWN when worker death makes the outcome
+3. Register the proxy with AdapterHost from validated Runtime configuration.
+4. Add worker-generation identity to every RPC request and response.
+5. Route invoke, stream, cancel, health and close through that proxy.
+6. Apply deadlines, bounded concurrency, backpressure, and request correlation.
+7. Mark all in-flight requests UNKNOWN when worker death makes the outcome
    uncertain. Never automatically replay non-idempotent operations.
-7. Add fault injection for abrupt exit, delayed response, duplicate response,
+8. Add fault injection for abrupt exit, delayed response, duplicate response,
    stale generation, malformed frame, and consumer disconnect.
 
 ### Batch B: MCP streaming transport
