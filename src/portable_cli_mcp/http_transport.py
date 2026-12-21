@@ -93,7 +93,7 @@ class MCPStreamableHTTPServer:
         self,
         writer: asyncio.StreamWriter,
         last_event_id: int,
-        token_digest: str,
+        token: str,
         session_id: str,
     ) -> None:
         self._sse_writers.add(writer)
@@ -109,7 +109,10 @@ class MCPStreamableHTTPServer:
                 ).encode("ascii")
             )
             await writer.drain()
+            token_digest = hashlib.sha256(token.encode()).hexdigest()
             while not writer.is_closing():
+                if not self.token_validator(token) or self._sessions.get(session_id) != token_digest:
+                    return
                 async with self._event_condition:
                     events = self._events.get(session_id, ())
                     if events and cursor < events[0][0] - 1:
@@ -278,7 +281,7 @@ class MCPStreamableHTTPServer:
                 if visible and last_event_id > visible[-1][0]:
                     await self._response(writer, 400, {"error": "Last-Event-ID is ahead of this session"})
                     return
-                await self._sse_stream(writer, last_event_id, token_digest, session)
+                await self._sse_stream(writer, last_event_id, token, session)
                 return
 
             if method == "DELETE":
