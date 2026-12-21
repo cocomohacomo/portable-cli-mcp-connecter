@@ -63,6 +63,9 @@ class SessionEventBridge:
         except asyncio.CancelledError:
             self._mark_unknown(run["run_id"], "bridge_cancelled")
             raise
+        except TimeoutError:
+            self._mark_unknown(run["run_id"], "provider_timeout_outcome_unknown")
+            raise
         except BaseException as exc:
             self._mark_failed(run["run_id"], type(exc).__name__)
             raise
@@ -95,6 +98,9 @@ class SessionEventBridge:
             self.store.transition(run["run_id"], "succeeded")
         except asyncio.CancelledError:
             self._mark_unknown(run["run_id"], "stream_cancelled")
+            raise
+        except TimeoutError:
+            self._mark_unknown(run["run_id"], "stream_timeout_outcome_unknown")
             raise
         except BaseException as exc:
             self._mark_failed(run["run_id"], type(exc).__name__)
