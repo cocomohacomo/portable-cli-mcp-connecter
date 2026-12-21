@@ -284,10 +284,9 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         data = next(line[6:] for line in frame.decode().split("\n") if line.startswith("data: "))
         acknowledgement = json.loads(data)
         self.assertEqual(acknowledgement["method"], "notifications/subscriptions/acknowledged")
-        self.assertEqual(
-            acknowledgement["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
-            "listen-1",
-        )
+        subscription_id = acknowledgement["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
+        self.assertIsInstance(subscription_id, str)
+        self.assertGreaterEqual(len(subscription_id), 16)
         self.assertEqual(acknowledgement["params"]["notifications"], {})
         writer.close()
         await writer.wait_closed()
