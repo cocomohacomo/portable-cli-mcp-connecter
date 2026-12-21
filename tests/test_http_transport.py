@@ -668,7 +668,8 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.write((
             f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
             "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
-            f"Mcp-Session-Id: {session}\r\nAccept: application/json\r\n"
+            f"Mcp-Session-Id: {session}\r\nMCP-Protocol-Version: 2025-03-26\r\n"
+            "Accept: application/json, text/event-stream\r\n"
             f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
         ).encode("ascii") + raw)
         await writer.drain()
