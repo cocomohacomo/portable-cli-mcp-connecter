@@ -52,7 +52,8 @@ and exits without Guardian having to kill it.
 - MCP `tools/call` with `_meta.progressToken` publishes terminal/progress notifications while preserving the standard invoke/result behavior. Explicit `_meta.portable-cli-mcp.stream: true` opts into the provider's native adapter stream, persists events through SessionEventBridge, and publishes `notifications/message` plus `notifications/progress` to that session's GET stream.
 - A terminal run-state notification is published after stream completion. Historical duplicate runs are not re-published.
 - SSE delivery failures do not interrupt an otherwise-running provider operation. Token revocation or MCP session deletion terminates an open SSE stream.
-- Current limitation: disconnecting the GET observer does not yet cancel the POST/provider operation. The durable bridge marks cancellation/uncertain outcomes UNKNOWN when its own stream is cancelled, but HTTP disconnect propagation and official MCP conformance tests remain open.
+- MCP `notifications/cancelled` is correlated to active tools/call requests by session and JSON-RPC request ID. The gateway asks the native adapter to cancel first; confirmed cancellation becomes CANCELLED, while an unconfirmed/error acknowledgement becomes UNKNOWN. The local call task is then stopped without overwriting that terminal state.
+- Current limitation: a raw HTTP disconnect is not itself interpreted as a cancellation notification. Official MCP conformance and cancellation fault-injection tests remain open.
 
 ## Residual work register
 
@@ -63,7 +64,7 @@ and exits without Guardian having to kill it.
 | P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
 | P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
 | P0 | Lifecycle | Ensure Guardian reaps the full process tree on all supported OSes | Windows Job Object + POSIX process-group tests |
-| P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and disconnect cancellation semantics | official protocol conformance suite + disconnect fault injection |
+| P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and HTTP disconnect/cancellation fault injection | official protocol conformance suite + disconnect fault injection |
 | P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
 | P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
 | P1 | Claude | Complete SDK session lifecycle, permissions, hooks, tools, MCP controls | SDK fake + authenticated live CLI tests |
@@ -98,8 +99,9 @@ and exits without Guardian having to kill it.
 4. [partial] Add transport tests for replay, response negotiation, and replay-window expiry; CI has not yet validated them.
 5. [done] Wire SessionEventBridge provider stream events to session-scoped SSE notifications when the MCP progress token is supplied.
 6. [done] Isolate each session's event buffer and terminate streams after session deletion or token revocation.
-7. [partial] Propagate HTTP observer disconnect to provider cancellation only where the provider confirms cancellation; otherwise persist UNKNOWN.
-8. Run the official MCP Streamable HTTP conformance suite and hostile-input tests.
+7. [done] Correlate MCP `notifications/cancelled` to active calls; ask the provider to cancel before stopping the local task and preserve UNKNOWN when confirmation is absent.
+8. [partial] Propagate raw HTTP disconnects only where protocol semantics and provider confirmation make cancellation safe.
+9. Run the official MCP Streamable HTTP conformance suite and hostile-input tests.
 
 ### Batch C: Runtime and provider parity
 
