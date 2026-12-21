@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import RuntimeConfig, load_config
+from .config import RuntimeConfig, load_config, resolve_under_root
 from .store import StateStore
 from .instance_lock import InstanceLock
 from .supervisor import ChildSpec, Supervisor
@@ -15,8 +15,11 @@ class Runtime:
     def __init__(self, root: Path, config: RuntimeConfig | None = None) -> None:
         self.root = root.resolve()
         self.config = config or load_config(self.root)
+        self.config.validate()
+        self.data_dir = resolve_under_root(self.root, self.config.data_dir)
+        self.backup_dir = resolve_under_root(self.root, self.config.backup_dir)
         self.store = StateStore(
-            self.root / self.config.data_dir / "runtime.sqlite3",
+            self.data_dir / "runtime.sqlite3",
             busy_timeout_ms=self.config.store_busy_timeout_ms,
         )
         specs = [
@@ -27,7 +30,7 @@ class Runtime:
             specs, shutdown_grace_seconds=self.config.shutdown_grace_seconds
         )
         self.recovered_runs = 0
-        self.instance_lock = InstanceLock(self.root / self.config.data_dir / 'runtime.lock')
+        self.instance_lock = InstanceLock(self.data_dir / "runtime.lock")
         self._started = False
 
     async def start(self) -> None:
@@ -52,7 +55,7 @@ class Runtime:
         try:
             await self.supervisor.stop()
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = self.root / self.config.backup_dir / f"runtime-{stamp}.sqlite3"
+            backup = self.backup_dir / f"runtime-{stamp}.sqlite3"
             return self.store.backup(backup)
         finally:
             self._started = False
