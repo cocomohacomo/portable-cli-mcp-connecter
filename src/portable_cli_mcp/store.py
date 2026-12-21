@@ -300,6 +300,14 @@ class StateStore:
             with open(temp_name, "rb") as stream:
                 os.fsync(stream.fileno())
             os.replace(temp_name, destination)
+            try:
+                dir_fd = os.open(destination.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
             return destination
         except BaseException:
             try:
