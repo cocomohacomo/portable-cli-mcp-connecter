@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 import hashlib
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
+
+from .store import StoreError
 
 from .adapter import AdapterRequest
 from .bridge import SessionEventBridge
@@ -15,6 +17,7 @@ class GatewayAuthorizationError(PermissionError):
 
 
 Authorizer = Callable[[str, str], bool]
+EventPublisher = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 def _tool_name(provider_id: str, capability_id: str) -> str:
@@ -114,6 +117,9 @@ class MCPGatewayService:
         provider_id: str,
         capability_id: str,
         arguments: Mapping[str, Any],
+        *,
+        progress_token: str | int | float | None = None,
+        event_publisher: EventPublisher | None = None,
     ) -> dict[str, Any]:
         if not access_token:
             raise GatewayAuthorizationError("missing access token")
@@ -137,6 +143,49 @@ class MCPGatewayService:
             session_id=arguments.get("session_id"),
             timeout_seconds=arguments.get("timeout_seconds"),
         )
+        if progress_token is not None:
+            if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int, float)):
+                raise ValueError("progressToken must be a string or number")
+            try:
+                self.bridge.store.get_run_by_request_id(request_id)
+                duplicate = True
+            except StoreError:
+                duplicate = False
+            streamed = 0
+            async for event in self.bridge.stream(provider_id, request):
+                streamed += 1
+                if event_publisher is not None and not duplicate:
+                    payload = {
+                        "run_id": event["run_id"],
+                        "sequence": event["sequence"],
+                        "event_type": event["event_type"],
+                        "payload": event["payload"],
+                    }
+                    await event_publisher({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {
+                            "level": "info",
+                            "logger": "portable-cli-mcp",
+                            "data": payload,
+                        },
+                    })
+                    await event_publisher({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": progress_token,
+                            "progress": streamed,
+                            "message": event["event_type"],
+                        },
+                    })
+            run = self.bridge.store.get_run_by_request_id(request_id)
+            return {
+                "run": run,
+                "duplicate": duplicate,
+                "result": {"streamed_events": streamed, "streaming": True},
+            }
+
         run, result, created = await self.bridge.execute(provider_id, request)
         return {
             "run": run,
