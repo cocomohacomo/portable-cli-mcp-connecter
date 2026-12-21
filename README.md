@@ -95,3 +95,8 @@ CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで�
 - Gateway再起動後に結果を照合できない実行は `unknown` とし、自動再実行しません。
 - 危険な権限回避モードを既定で有効にしません。
 - 本リポジトリの初期段階はMCPサーバとして完成していません。
+
+
+## Security and local MCP endpoint
+
+The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated JSON-mode MCP HTTP endpoint. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The HTTP endpoint currently does not implement SSE server-push or tunnel lifecycle; it binds to loopback only.
