@@ -8,17 +8,9 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import subprocess
-from dataclasses import dataclass
 from typing import Callable
 
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
-
-
-@dataclass(frozen=True, slots=True)
-class ProbeCommand:
-    argv: tuple[str, ...]
-    returncode: int
-    output: str
 
 
 def _default_run(argv: list[str], **kwargs):
