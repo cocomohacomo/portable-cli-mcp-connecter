@@ -255,8 +255,18 @@ class AdapterHost:
                 try:
                     semaphore = self._semaphores.get(provider_id)
                     if semaphore is not None:
-                        async with semaphore:
+                        # Drain every permit, not merely one. Acquiring a single
+                        # semaphore slot would allow close() to race with the
+                        # remaining in-flight operations when max_concurrency > 1.
+                        acquired = 0
+                        try:
+                            for _ in range(self._max_concurrency):
+                                await semaphore.acquire()
+                                acquired += 1
                             await adapter.close()
+                        finally:
+                            for _ in range(acquired):
+                                semaphore.release()
                     else:
                         await adapter.close()
                 except BaseException as exc:
