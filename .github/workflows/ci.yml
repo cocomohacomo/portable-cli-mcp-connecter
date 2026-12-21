@@ -72,7 +72,7 @@ jobs:
 
   test-macos:
     concurrency:
-      group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-macos-${{ matrix.python-version }}
+      group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-macos-latest-${{ matrix.python-version }}
       cancel-in-progress: true
     timeout-minutes: 20
     strategy:
