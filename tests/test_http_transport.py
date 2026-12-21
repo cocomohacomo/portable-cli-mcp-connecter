@@ -247,7 +247,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             "jsonrpc": "2.0", "id": "modern-stream", "method": "tools/call",
             "params": {
                 "name": "demo__session__send",
-                "arguments": {"request_id": "modern-stream-run", "arguments": {}},
+                "arguments": {"prompt": "hello from modern MCP"},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
