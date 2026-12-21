@@ -35,6 +35,7 @@ class ACPStdioClient:
         self._write_lock = asyncio.Lock()
         self._closed = False
         self.server_info: dict[str, Any] = {}
+        self.agent_capabilities: dict[str, Any] = {}
 
     async def start(self) -> dict[str, Any]:
         if self.process is not None:
@@ -53,6 +54,7 @@ class ACPStdioClient:
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
             })
             self.server_info = dict(response.get("agentInfo") or {})
+            self.agent_capabilities = dict(response.get("agentCapabilities") or {})
             return response
         except BaseException:
             await self.close()
@@ -188,6 +190,7 @@ class AntigravityACPAdapter:
         self._dispatcher_task: asyncio.Task | None = None
         self._started = False
         self._version = "unknown"
+        self._agent_capabilities: dict[str, Any] = {}
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         caps = tuple(Capability(
@@ -198,6 +201,7 @@ class AntigravityACPAdapter:
         ) for cid, title in (
             ("session.new", "Create session"), ("session.prompt", "Send prompt"),
             ("session.list", "List sessions"), ("session.load", "Load session"),
+            ("session.resume", "Resume session"), ("session.close", "Close session"),
             ("session.fork", "Fork session"), ("session.cancel", "Cancel turn"),
             ("session.set_mode", "Set execution mode"), ("session.set_model", "Set model"),
             ("permission.request", "Native permission requests"), ("files.diff", "File diffs"),
@@ -213,7 +217,14 @@ class AntigravityACPAdapter:
         self._started = True
         self._dispatcher_task = asyncio.create_task(self._dispatch_notifications(), name="agy-acp-dispatch")
         self._version = str(info.get("version") or info.get("name") or "connected")
+        self._agent_capabilities = dict(self.client.agent_capabilities)
         self._started = True
+
+    def _supports_session(self, capability: str) -> bool:
+        session_caps = self._agent_capabilities.get("sessionCapabilities") or {}
+        if not isinstance(session_caps, Mapping):
+            return False
+        return capability in session_caps and session_caps[capability] is not False
 
     async def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.approval_broker is None:
@@ -266,20 +277,56 @@ class AntigravityACPAdapter:
             self._sessions.add(session_id)
             return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation == "session.list":
+            if not self._supports_session("list"):
+                raise AdapterError("Antigravity ACP agent did not advertise session list support")
             result = await client.request("session/list", {})
             return AdapterResult(request.request_id, "completed", result)
         if request.operation == "session.load":
+            if self._agent_capabilities.get("loadSession") is not True:
+                raise AdapterError("Antigravity ACP agent did not advertise loadSession support")
             session_id = request.payload.get("session_id")
-            result = await client.request("session/load", {"sessionId": session_id, "mcpServers": []})
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            result = await client.request("session/load", {
+                "sessionId": session_id, "cwd": str(__import__("pathlib").Path(self.workspace).expanduser().resolve()),
+                "mcpServers": [],
+            })
             self._sessions.add(str(session_id))
             return AdapterResult(request.request_id, "completed", result, str(session_id))
         if request.operation == "session.fork":
-            session_id = request.payload.get("session_id")
+            if not self._supports_session("fork"):
+                raise AdapterError("Antigravity ACP agent did not advertise session fork support")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
             result = await client.request("session/fork", {"sessionId": session_id, "mcpServers": []})
             new_id = result.get("sessionId")
             if new_id:
                 self._sessions.add(str(new_id))
             return AdapterResult(request.request_id, "completed", result, str(new_id) if new_id else None)
+        if request.operation == "session.resume":
+            if not self._supports_session("resume"):
+                raise AdapterError("Antigravity ACP agent did not advertise session resume support")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            from pathlib import Path
+            result = await client.request("session/resume", {
+                "sessionId": session_id,
+                "cwd": str(Path(self.workspace).expanduser().resolve()),
+                "mcpServers": [],
+            })
+            self._sessions.add(session_id)
+            return AdapterResult(request.request_id, "completed", result, session_id)
+        if request.operation == "session.close":
+            if not self._supports_session("close"):
+                raise AdapterError("Antigravity ACP agent did not advertise session close support")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            result = await client.request("session/close", {"sessionId": session_id})
+            self._sessions.discard(session_id)
+            return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation in {"session.set_mode", "session.set_model"}:
             session_id = request.session_id or request.payload.get("session_id")
             option = "mode" if request.operation.endswith("mode") else "model"
