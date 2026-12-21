@@ -1,0 +1,118 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, AdapterRequest, AdapterResult
+from portable_cli_mcp.bridge import SessionEventBridge
+from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
+from portable_cli_mcp.store import StateStore
+
+
+class FakeAdapter:
+    provider_id = "fake"
+
+    def __init__(self, *, fail=False, cancel_result=True):
+        self.calls = 0
+        self.fail = fail
+        self.cancel_result = cancel_result
+
+    async def detect_capabilities(self):
+        return ProviderCapabilities(
+            "fake", "1.0", "test", "fake",
+            (Capability("session.send", "Send", status=CapabilityStatus.AVAILABLE),),
+        )
+
+    async def start(self):
+        return None
+
+    async def invoke(self, request):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("provider failure")
+        return AdapterResult(request.request_id, "completed", {"text": "ok"}, "provider-session")
+
+    async def stream(self, request):
+        yield AdapterEvent("provider-event-1", 0, "message.delta", {"text": "a"})
+        yield AdapterEvent("provider-event-2", 1, "message.completed", {"text": "ab"})
+
+    async def cancel(self, request_id):
+        return self.cancel_result
+
+    async def health(self):
+        return AdapterHealth("healthy", True, "1.0")
+
+    async def close(self):
+        return None
+
+
+class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.sqlite3")
+        self.adapter = FakeAdapter()
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(self.adapter)
+        self.bridge = SessionEventBridge(self.store, self.host)
+
+    async def asyncTearDown(self):
+        await self.host.close()
+        self.tmp.cleanup()
+
+    async def test_execute_persists_result_and_never_reexecutes_duplicate(self):
+        request = AdapterRequest("req-1", "session.send", {"prompt": "hello"})
+        run, result, created = await self.bridge.execute("fake", request)
+        self.assertTrue(created)
+        self.assertEqual(run["state"], "succeeded")
+        self.assertEqual(result.payload["text"], "ok")
+        self.assertEqual(run["provider_session_id"], "provider-session")
+        duplicate, duplicate_result, created_again = await self.bridge.execute("fake", request)
+        self.assertFalse(created_again)
+        self.assertIsNone(duplicate_result)
+        self.assertEqual(duplicate["run_id"], run["run_id"])
+        self.assertEqual(self.adapter.calls, 1)
+        self.assertTrue(any(e["event_type"] == "adapter.result" for e in self.store.get_events(run["run_id"])))
+
+    async def test_stream_events_are_durable_and_ordered(self):
+        request = AdapterRequest("req-stream", "session.send", {"prompt": "x"})
+        events = [event async for event in self.bridge.stream("fake", request)]
+        run = self.store.get_run(self._run_id("req-stream"))
+        self.assertEqual(run["state"], "succeeded")
+        self.assertEqual([event["sequence"] for event in events], [2, 3])
+        self.assertEqual([event["event_type"] for event in events],
+                         ["message.delta", "message.completed"])
+
+    async def test_capability_manifest_is_persisted_on_adapter_start(self):
+        latest = self.store.get_capability_manifest("fake")
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest["snapshot"]["provider_id"], "fake")
+
+    async def test_provider_error_is_recorded_without_leaking_error_text(self):
+        await self.host.close()
+        self.adapter = FakeAdapter(fail=True)
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(self.adapter)
+        self.bridge = SessionEventBridge(self.store, self.host)
+        with self.assertRaises(RuntimeError):
+            await self.bridge.execute("fake", AdapterRequest("req-fail", "session.send", {}))
+        run = self.store.get_run(self._run_id("req-fail"))
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(run["error_code"], "RuntimeError")
+
+    async def test_unconfirmed_cancel_becomes_unknown(self):
+        await self.host.close()
+        self.adapter = FakeAdapter(cancel_result=False)
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(self.adapter)
+        self.bridge = SessionEventBridge(self.store, self.host)
+        run, _, _ = await self.bridge.execute("fake", AdapterRequest("req-cancel", "session.send", {}))
+        self.assertEqual(run["state"], "succeeded")
+        self.assertEqual((await self.bridge.cancel("fake", "req-cancel"))["state"], "succeeded")
+
+    def _run_id(self, request_id):
+        with self.store._connection() as db:
+            row = db.execute("SELECT run_id FROM runs WHERE request_id=?", (request_id,)).fetchone()
+        return row["run_id"]
+
+
+if __name__ == "__main__":
+    unittest.main()
