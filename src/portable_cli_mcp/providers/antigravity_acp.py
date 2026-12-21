@@ -295,12 +295,13 @@ class AntigravityACPAdapter:
         prompt = request.payload.get("prompt")
         if not isinstance(session_id, str) or not isinstance(prompt, str):
             raise ValueError("session_id and prompt are required")
-        self._event_seq = 0
+        sequence = 0
         self._active_sessions[request.request_id] = session_id
         queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
         async def emit(event_type: str, payload: Mapping[str, Any]):
-            self._event_seq += 1
-            return AdapterEvent(f"agy-{request.request_id}-{self._event_seq}", self._event_seq, event_type, dict(payload))
+            nonlocal sequence
+            sequence += 1
+            return AdapterEvent(f"agy-{request.request_id}-{sequence}", sequence, event_type, dict(payload))
         async def run_prompt():
             await client.request("session/prompt", {
                 "sessionId": session_id, "prompt": [{"type": "text", "text": prompt}],
@@ -331,7 +332,9 @@ class AntigravityACPAdapter:
         return False
 
     async def health(self) -> AdapterHealth:
-        alive = self.client is not None and self.client.process is not None and self.client.process.returncode is None
+        alive = (self.client is not None and self.client.process is not None
+                 and self.client.process.returncode is None
+                 and self._dispatcher_task is not None and not self._dispatcher_task.done())
         return AdapterHealth("ready" if alive else "stopped", bool(alive), self._version)
 
     async def close(self) -> None:
