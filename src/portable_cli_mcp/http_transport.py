@@ -452,6 +452,9 @@ class MCPStreamableHTTPServer:
                     "request_id": internal_request_id,
                 }
                 self._active_calls[active_key] = active_call
+                # Let the call create its durable run before a concurrent
+                # notifications/cancelled request can look it up.
+                await asyncio.sleep(0)
                 try:
                     payload = await task
                 except asyncio.CancelledError:
