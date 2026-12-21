@@ -10,7 +10,7 @@ import signal
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,8 @@ class ChildSpec:
     max_restarts: int = 3
     backoff_base_seconds: float = 0.5
     backoff_max_seconds: float = 15.0
+    startup_payload: Mapping[str, Any] | None = None
+    startup_timeout_seconds: float = 30.0
 
     def validate(self) -> None:
         if not self.name or not self.argv or any(not part for part in self.argv):
@@ -32,6 +34,10 @@ class ChildSpec:
             raise ValueError("invalid restart backoff")
         if any(not isinstance(k, str) or not isinstance(v, str) for k, v in self.env.items()):
             raise ValueError("child environment must contain string pairs")
+        if not 1 <= self.startup_timeout_seconds <= 300:
+            raise ValueError("startup_timeout_seconds must be between 1 and 300")
+        if self.startup_payload is not None and not isinstance(self.startup_payload, Mapping):
+            raise ValueError("startup_payload must be a mapping")
 
 
 @dataclass
@@ -42,6 +48,7 @@ class ChildStatus:
     restart_count: int = 0
     last_exit_code: int | None = None
     last_error: str | None = None
+    worker: dict[str, Any] | None = None
 
 
 class Supervisor:
@@ -103,6 +110,10 @@ class Supervisor:
                     "env": dict(spec.env),
                     "shutdown_grace_seconds": self._grace,
                 }
+                if spec.startup_payload is not None:
+                    request["startup_payload"] = dict(spec.startup_payload)
+                    request["startup_timeout"] = spec.startup_timeout_seconds
+                }
                 guardian.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
                 await guardian.stdin.drain()
                 line = await asyncio.wait_for(guardian.stdout.readline(), timeout=10.0)
@@ -113,10 +124,12 @@ class Supervisor:
                     raise RuntimeError(f"guardian startup failed: {handshake.get('error', 'invalid handshake')}")
                 self._child_pids[spec.name] = handshake["pid"]
                 status.pid = handshake["pid"]
+                status.worker = handshake.get("worker")
                 status.state = "running"
                 exit_code = await guardian.wait()
                 status.last_exit_code = exit_code
                 status.pid = None
+                status.worker = None
                 self._child_pids.pop(spec.name, None)
                 self._processes.pop(spec.name, None)
                 if self._stopping.is_set():
@@ -129,6 +142,7 @@ class Supervisor:
             except Exception as exc:
                 status.last_error = type(exc).__name__
                 status.pid = None
+                status.worker = None
                 self._child_pids.pop(spec.name, None)
                 if guardian is not None and guardian.returncode is None:
                     # EOF asks the guardian to reap its adapter before we force-kill it.
@@ -201,4 +215,5 @@ class Supervisor:
         self._child_pids.clear()
         for status in self._statuses.values():
             status.pid = None
+            status.worker = None
             status.state = "stopped"
