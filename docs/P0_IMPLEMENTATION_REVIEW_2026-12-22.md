@@ -50,7 +50,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 
 ## Remaining acceptance gates
 
-- The official 2026-07-28 server-stateless scenario reached 28/28 checks on an earlier reviewed head; tools/list, simple-text and error scenarios also passed. The progress scenario exposed a fixture that emitted only one progress event; the fixture now emits three. Final CI matrix and all targeted official MCP conformance scenarios must pass on the current PR head.
+- The official 2026-07-28 server-stateless scenario reached 28/28 checks on an earlier reviewed head; tools/list and simple-text scenarios also passed. The progress scenario exposed a fixture that emitted only one progress event; the fixture now emits three. Final CI matrix and all targeted official MCP conformance scenarios must pass on the current PR head.
 - Windows CI must validate the descendant-tree Job Object test; direct physical Windows Guardian process-kill testing remains a separate acceptance check.
 - Cross-process parent-death and delayed/duplicate terminal-frame fault injection for Worker RPC remains.
 - Full MCP server capabilities outside this product's tools-only gateway (resources, prompts, sampling and elicitation) are not part of this P0 transport claim.
