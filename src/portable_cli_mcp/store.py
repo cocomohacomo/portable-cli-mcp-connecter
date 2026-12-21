@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_REQUEST_BYTES = 2_000_000
 MAX_EVENT_BYTES = 1_000_000
 ACTIVE_STATES = ("accepted", "persisted", "starting", "running", "awaiting_approval", "cancelling")
@@ -106,7 +106,7 @@ class StateStore:
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     version INTEGER NOT NULL
                 );
-                INSERT OR IGNORE INTO schema_meta(singleton, version) VALUES(1, 1);
+                INSERT OR IGNORE INTO schema_meta(singleton, version) VALUES(1, 2);
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     request_id TEXT NOT NULL UNIQUE,
@@ -131,6 +131,26 @@ class StateStore:
                 );
             """)
             version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
+            if version == 1:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS capability_manifests (
+                        manifest_id TEXT PRIMARY KEY,
+                        provider_id TEXT NOT NULL,
+                        provider_version TEXT NOT NULL,
+                        adapter_version TEXT NOT NULL,
+                        fingerprint TEXT NOT NULL,
+                        detected_at TEXT NOT NULL,
+                        snapshot_json TEXT NOT NULL,
+                        previous_fingerprint TEXT,
+                        change_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(provider_id, fingerprint)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_capability_history
+                        ON capability_manifests(provider_id, created_at DESC);
+                    UPDATE schema_meta SET version=2 WHERE singleton=1;
+                """)
+                version = 2
             if version != SCHEMA_VERSION:
                 raise StoreError(f"Unsupported database schema version: {version}")
 
@@ -270,6 +290,103 @@ class StateStore:
             self.transition(row["run_id"], "unknown", error_code="runtime_restarted")
             count += 1
         return count
+
+    def save_capability_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        """Persist a sanitized capability snapshot and its versioned diff atomically."""
+        required = ("provider_id", "provider_version", "adapter_version", "detected_at", "capabilities")
+        if not isinstance(manifest, dict) or any(key not in manifest for key in required):
+            raise ValueError("capability manifest is missing required fields")
+        safe = redact_sensitive(manifest)
+        serialized = self._json(safe)
+        if len(serialized.encode("utf-8")) > MAX_EVENT_BYTES:
+            raise ValueError("capability manifest exceeds the configured safety limit")
+        fingerprint = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        provider_id = str(safe["provider_id"])
+        now = utc_now()
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM capability_manifests WHERE provider_id=? AND fingerprint=?",
+                (provider_id, fingerprint),
+            ).fetchone()
+            if existing:
+                db.commit()
+                return {
+                    "manifest_id": existing["manifest_id"],
+                    "provider_id": provider_id,
+                    "fingerprint": fingerprint,
+                    "changed": False,
+                    "changes": json.loads(existing["change_json"]),
+                }
+            previous = db.execute(
+                "SELECT * FROM capability_manifests WHERE provider_id=? ORDER BY created_at DESC LIMIT 1",
+                (provider_id,),
+            ).fetchone()
+            old_snapshot = json.loads(previous["snapshot_json"]) if previous else None
+            old_items = {item["id"]: item for item in (old_snapshot or {}).get("capabilities", [])}
+            new_items = {item["id"]: item for item in safe.get("capabilities", [])}
+            changes = {
+                "added": sorted(set(new_items) - set(old_items)),
+                "removed": sorted(set(old_items) - set(new_items)),
+                "modified": sorted(
+                    key for key in set(old_items) & set(new_items)
+                    if old_items[key] != new_items[key]
+                ),
+                "provider_version_changed": bool(
+                    previous and previous["provider_version"] != str(safe["provider_version"])
+                ),
+                "adapter_version_changed": bool(
+                    previous and previous["adapter_version"] != str(safe["adapter_version"])
+                ),
+            }
+            manifest_id = str(uuid.uuid4())
+            db.execute(
+                """INSERT INTO capability_manifests
+                   (manifest_id,provider_id,provider_version,adapter_version,fingerprint,
+                    detected_at,snapshot_json,previous_fingerprint,change_json,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (manifest_id, provider_id, str(safe["provider_version"]),
+                 str(safe["adapter_version"]), fingerprint, str(safe["detected_at"]),
+                 serialized, previous["fingerprint"] if previous else None,
+                 self._json(changes), now),
+            )
+            db.commit()
+            return {
+                "manifest_id": manifest_id,
+                "provider_id": provider_id,
+                "fingerprint": fingerprint,
+                "changed": True,
+                "changes": changes,
+            }
+
+    def get_capability_manifest(self, provider_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connection() as db:
+            row = db.execute(
+                "SELECT * FROM capability_manifests WHERE provider_id=? ORDER BY created_at DESC LIMIT 1",
+                (provider_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["snapshot"] = json.loads(result.pop("snapshot_json"))
+            result["changes"] = json.loads(result.pop("change_json"))
+            return result
+
+    def list_capability_history(self, provider_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._lock, self._connection() as db:
+            rows = db.execute(
+                """SELECT manifest_id,provider_id,provider_version,adapter_version,
+                          fingerprint,detected_at,previous_fingerprint,change_json,created_at
+                   FROM capability_manifests WHERE provider_id=?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (provider_id, limit),
+            ).fetchall()
+            return [
+                {**dict(row), "changes": json.loads(row["change_json"])}
+                for row in rows
+            ]
 
     def integrity_check(self) -> list[str]:
         with self._lock, self._connection() as db:
