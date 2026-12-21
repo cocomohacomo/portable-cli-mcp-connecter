@@ -20,6 +20,8 @@ class ConfigTests(unittest.TestCase):
             RuntimeConfig.from_mapping({"workers": {"unknown": {"options": {}}}})
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"workers": {"claude": {"ipc_secret": "must-not-be-configured"}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"hooks": {"api_key": "nope"}}}}})
 
     def test_initialize_and_load_default_config(self):
         with tempfile.TemporaryDirectory() as tmp:
