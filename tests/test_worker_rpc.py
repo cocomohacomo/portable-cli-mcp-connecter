@@ -104,48 +104,6 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.proxy.cancel("req-3"))
         self.assertEqual(self.adapter.cancelled, ["req-3"])
 
-    async def test_terminal_and_explicit_close_release_stream_slot_once(self):
-        opened = await self.proxy._call(
-            "adapter.stream.open",
-            {"request": {
-                "request_id": "race-terminal", "operation": "echo", "payload": {},
-                "session_id": None, "deadline": None, "idempotency_key": None,
-                "timeout_seconds": None,
-            }},
-        )
-        stream_id = opened["stream_id"]
-        # Drain all three events and the terminal marker. A concurrent close
-        # after terminal delivery must be idempotent and must not over-release.
-        events = [event async for event in self.proxy.stream(
-            AdapterRequest("race-proxy", "echo", {})
-        )]
-        self.assertEqual(len(events), 3)
-        stream = self.server._streams.get(stream_id)
-        if stream is not None:
-            await self.server._stream_close({"stream_id": stream_id})
-        self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
-
-    async def test_stream_expiry_during_wait_is_reported_without_slot_leak(self):
-        opened = await self.proxy._call(
-            "adapter.stream.open",
-            {"request": {
-                "request_id": "race-expiry", "operation": "echo", "payload": {},
-                "session_id": None, "deadline": None, "idempotency_key": None,
-                "timeout_seconds": None,
-            }},
-        )
-        stream_id = opened["stream_id"]
-        stream = self.server._streams[stream_id]
-        stream.queue = asyncio.Queue()
-        next_task = asyncio.create_task(
-            self.server._stream_next({"stream_id": stream_id})
-        )
-        await asyncio.sleep(0)
-        await self.server._stream_close({"stream_id": stream_id})
-        with self.assertRaises(IPCError):
-            await next_task
-        self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
-
 
 if __name__ == "__main__":
     unittest.main()

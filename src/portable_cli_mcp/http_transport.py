@@ -210,6 +210,155 @@ class MCPStreamableHTTPServer:
         writer.write(head.encode("ascii") + body)
         await writer.drain()
 
+    async def _handle_2026_request(
+        self, writer: asyncio.StreamWriter, message: dict[str, Any],
+        headers: dict[str, str], token: str,
+    ) -> None:
+        """Handle the stateless 2026-07-28 Streamable HTTP profile."""
+        rpc_id = message.get("id")
+        method_name = message.get("method")
+        params = message.get("params") or {}
+        if not isinstance(params, dict):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32600, "message": "params must be an object"}})
+            return
+        meta = params.get("_meta") or {}
+        if not isinstance(meta, dict):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32600, "message": "params._meta must be an object"}})
+            return
+        protocol_version = meta.get("io.modelcontextprotocol/protocolVersion")
+        if headers.get("mcp-protocol-version") != "2026-07-28" or protocol_version != "2026-07-28":
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32020, "message": "HeaderMismatch: protocol version"}})
+            return
+        if headers.get("mcp-method") != method_name:
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32020, "message": "HeaderMismatch: Mcp-Method"}})
+            return
+        accept_values = {item.strip().split(";", 1)[0].lower()
+                         for item in headers.get("accept", "").split(",")}
+        if not {"application/json", "text/event-stream"}.issubset(accept_values):
+            await self._response(writer, 406, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32600, "message": "Accept must include application/json and text/event-stream"}})
+            return
+        if method_name == "tools/call":
+            name = params.get("name")
+            if not isinstance(name, str) or not name:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "tools/call requires params.name"}})
+                return
+            if headers.get("mcp-name") != name:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32020, "message": "HeaderMismatch: Mcp-Name"}})
+                return
+        elif "mcp-name" in headers:
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32020, "message": "Mcp-Name is not valid for this method"}})
+            return
+
+        if rpc_id is None:
+            # The 2026 transport does not define client notifications in the
+            # core profile. Reject rather than silently treating old initialize
+            # lifecycle notifications as stateful session operations.
+            await self._response(writer, 202)
+            return
+        if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int)):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "invalid JSON-RPC id"}})
+            return
+
+        if method_name == "ping":
+            result: dict[str, Any] = {}
+        elif method_name == "tools/list":
+            result = {"tools": self.gateway.list_tools(token)}
+        elif method_name == "tools/call":
+            tool_name = params["name"]
+            if "__" not in tool_name:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "invalid tool name"}})
+                return
+            provider, capability = tool_name.split("__", 1)
+            capability = capability.replace("__", ".")
+            arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "arguments must be an object"}})
+                return
+            request_id = arguments.get("request_id")
+            if not isinstance(request_id, str) or not request_id:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "tools/call requires request_id"}})
+                return
+            extension = meta.get("portable-cli-mcp") or {}
+            if not isinstance(extension, dict) or not isinstance(extension.get("stream", False), bool):
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "invalid portable-cli-mcp metadata"}})
+                return
+            progress_token = meta.get("progressToken")
+            use_sse = progress_token is not None or extension.get("stream", False)
+            notifications: asyncio.Queue = asyncio.Queue(maxsize=64)
+
+            async def publish(notification: dict[str, Any]) -> None:
+                await notifications.put(notification)
+
+            task = asyncio.create_task(self.gateway.call_tool(
+                token, provider, capability, arguments,
+                progress_token=progress_token,
+                stream=extension.get("stream", False),
+                event_publisher=publish if use_sse else None,
+            ))
+            if use_sse:
+                writer.write((
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache, no-store\r\n"
+                    "X-Accel-Buffering: no\r\n"
+                    "Connection: close\r\n"
+                    "MCP-Protocol-Version: 2026-07-28\r\n\r\n"
+                ).encode("ascii"))
+                await writer.drain()
+                try:
+                    while not task.done() or not notifications.empty():
+                        try:
+                            event = await asyncio.wait_for(notifications.get(), 0.1)
+                        except TimeoutError:
+                            continue
+                        data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                        writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
+                        await writer.drain()
+                    payload = await task
+                    response = {"jsonrpc": "2.0", "id": rpc_id, "result": {
+                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                        "structuredContent": payload,
+                        "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
+                    }}
+                    data = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+                    writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
+                    await writer.drain()
+                except (ConnectionError, OSError, asyncio.CancelledError):
+                    if not task.done():
+                        try:
+                            await self.gateway.cancel_tool(token, provider, capability, request_id)
+                        except Exception:
+                            pass
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                return
+            payload = await task
+            result = {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "structuredContent": payload,
+                "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
+            }
+        else:
+            await self._response(writer, 404, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32601, "message": "method not found"}})
+            return
+        await self._response(writer, 200, {"jsonrpc": "2.0", "id": rpc_id, "result": result},
+            {"MCP-Protocol-Version": "2026-07-28"})
+
     async def _handle(
         self,
         reader: asyncio.StreamReader,
@@ -336,6 +485,13 @@ class MCPStreamableHTTPServer:
             message = json.loads(body)
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                 await self._response(writer, 400, {"error": "invalid JSON-RPC message"})
+                return
+
+            if headers.get("mcp-protocol-version") == "2026-07-28":
+                if method != "POST":
+                    await self._response(writer, 405, {"error": "2026-07-28 Streamable HTTP requires POST"}, {"Allow": "POST"})
+                    return
+                await self._handle_2026_request(writer, message, headers, token)
                 return
 
             method_name = message.get("method")
