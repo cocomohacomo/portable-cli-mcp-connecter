@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-from typing import Any, Mapping
+from typing import Any, Mapping, Awaitable, Callable
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
@@ -20,10 +20,13 @@ class ACPProtocolError(AdapterError):
 
 class ACPStdioClient:
     def __init__(self, command: str = "agy", *, args: tuple[str, ...] = ("acp",),
-                 request_timeout: float = 30.0) -> None:
+                 request_timeout: float = 30.0,
+                 request_handler: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None) -> None:
         self.command = command
         self.args = args
         self.request_timeout = request_timeout
+        self.request_handler = request_handler
+        self._server_request_tasks: set[asyncio.Task] = set()
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -99,10 +102,9 @@ class ACPStdioClient:
                             future.set_result(message.get("result") or {})
                 elif "method" in message:
                     if "id" in message:
-                        # No permission is ever auto-approved. Until an approval bridge
-                        # exists, deny agent-originated requests and surface an event.
-                        await self._write({"jsonrpc": "2.0", "id": message["id"],
-                                           "result": {"outcome": "cancelled"}})
+                        task = asyncio.create_task(self._answer_server_request(message))
+                        self._server_request_tasks.add(task)
+                        task.add_done_callback(self._server_request_tasks.discard)
                     try:
                         self._notifications.put_nowait(message)
                     except asyncio.QueueFull:
@@ -117,6 +119,22 @@ class ACPStdioClient:
             for future in tuple(self._pending.values()):
                 if not future.done():
                     future.set_exception(ACPProtocolError("ACP process closed"))
+
+    async def _answer_server_request(self, message: dict[str, Any]) -> None:
+        request_id = message.get("id")
+        try:
+            if self.request_handler is None:
+                result = {"outcome": "cancelled"}
+            else:
+                result = await self.request_handler(str(message.get("method", "")),
+                                                    dict(message.get("params") or {}))
+            await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
+        except BaseException:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "result": {"outcome": "cancelled"}})
+            except BaseException:
+                pass
 
     async def next_notification(self, timeout: float | None = None) -> dict[str, Any]:
         if timeout is None:
@@ -140,6 +158,10 @@ class ACPStdioClient:
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
+        for task in tuple(self._server_request_tasks):
+            task.cancel()
+        if self._server_request_tasks:
+            await asyncio.gather(*self._server_request_tasks, return_exceptions=True)
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
@@ -153,14 +175,17 @@ class AntigravityACPAdapter:
     adapter_version = "0.1.0"
 
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
-                 workspace: str = ".", request_timeout: float = 30.0) -> None:
+                 workspace: str = ".", request_timeout: float = 30.0,
+                 approval_broker: Any | None = None, approval_timeout: float = 120.0) -> None:
         self.command, self.args, self.workspace = command, args, workspace
         self.request_timeout = request_timeout
+        self.approval_broker, self.approval_timeout = approval_broker, approval_timeout
         self.client: ACPStdioClient | None = None
         self._sessions: set[str] = set()
         self._active_sessions: dict[str, str] = {}
         self._event_seq = 0
-        self._prompt_lock = asyncio.Lock()
+        self._session_queues: dict[str, asyncio.Queue] = {}
+        self._dispatcher_task: asyncio.Task | None = None
         self._started = False
         self._version = "unknown"
 
@@ -182,10 +207,41 @@ class AntigravityACPAdapter:
                                     "acp-stdio", caps, diagnostics=("live ACP handshake required",))
 
     async def start(self) -> None:
-        self.client = ACPStdioClient(self.command, args=self.args, request_timeout=self.request_timeout)
+        self.client = ACPStdioClient(self.command, args=self.args, request_timeout=self.request_timeout,
+                                     request_handler=self._handle_server_request)
         info = await self.client.start()
+        self._started = True
+        self._dispatcher_task = asyncio.create_task(self._dispatch_notifications(), name="agy-acp-dispatch")
         self._version = str(info.get("version") or info.get("name") or "connected")
         self._started = True
+
+    async def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self.approval_broker is None:
+            return {"outcome": "cancelled"}
+        decision = await self.approval_broker.request(
+            "antigravity", str(params.get("sessionId") or "unknown"),
+            {"method": method, "params": params}, timeout=self.approval_timeout,
+        )
+        options = params.get("options") or []
+        desired = "allow_once" if decision.get("allow") else "reject_once"
+        selected = next((item for item in options if item.get("kind") == desired), None)
+        if selected is None:
+            return {"outcome": "cancelled"}
+        return {"outcome": "selected", "optionId": selected.get("optionId")}
+
+    async def _dispatch_notifications(self) -> None:
+        assert self.client is not None
+        while self._started:
+            message = await self.client.next_notification()
+            params = message.get("params") or {}
+            session_id = params.get("sessionId")
+            if not isinstance(session_id, str):
+                continue
+            queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
+            try:
+                queue.put_nowait(message)
+            except asyncio.QueueFull:
+                raise ACPProtocolError("session notification queue overflow")
 
     async def _require(self) -> ACPStdioClient:
         if not self._started or self.client is None:
@@ -241,6 +297,7 @@ class AntigravityACPAdapter:
             raise ValueError("session_id and prompt are required")
         self._event_seq = 0
         self._active_sessions[request.request_id] = session_id
+        queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
         async def emit(event_type: str, payload: Mapping[str, Any]):
             self._event_seq += 1
             return AdapterEvent(f"agy-{request.request_id}-{self._event_seq}", self._event_seq, event_type, dict(payload))
@@ -250,14 +307,14 @@ class AntigravityACPAdapter:
             })
         task = asyncio.create_task(run_prompt())
         try:
-            while not task.done() or not client._notifications.empty():
+            while not task.done() or not queue.empty():
+                if task.done() and queue.empty():
+                    break
                 try:
-                    message = await client.next_notification(timeout=0.2)
+                    message = await asyncio.wait_for(queue.get(), 0.2)
                 except asyncio.TimeoutError:
                     continue
-                params = message.get("params") or {}
-                if params.get("sessionId") == session_id:
-                    yield await emit(str(message.get("method")), params)
+                yield await emit(str(message.get("method")), message.get("params") or {})
             await task
             yield await emit("session.completed", {"session_id": session_id})
         finally:
@@ -271,7 +328,7 @@ class AntigravityACPAdapter:
         if session_id is None or self.client is None:
             return False
         await self.client.notify("session/cancel", {"sessionId": session_id})
-        return True
+        return False
 
     async def health(self) -> AdapterHealth:
         alive = self.client is not None and self.client.process is not None and self.client.process.returncode is None
@@ -279,6 +336,12 @@ class AntigravityACPAdapter:
 
     async def close(self) -> None:
         self._started = False
+        if self._dispatcher_task is not None:
+            self._dispatcher_task.cancel()
+            await asyncio.gather(self._dispatcher_task, return_exceptions=True)
+            self._dispatcher_task = None
         if self.client is not None:
             await self.client.close()
             self.client = None
+        self._session_queues.clear()
+        self._active_sessions.clear()
