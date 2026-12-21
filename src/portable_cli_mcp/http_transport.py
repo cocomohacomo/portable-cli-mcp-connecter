@@ -729,9 +729,22 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 413, {"error": "request too large"})
                 return
             body = await asyncio.wait_for(reader.readexactly(length), 10)
-            message = json.loads(body)
+            modern_transport = headers.get("mcp-protocol-version") == "2026-07-28"
+            try:
+                message = json.loads(body)
+            except json.JSONDecodeError:
+                if modern_transport:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "Parse error"}})
+                else:
+                    await self._response(writer, 400, {"error": "invalid JSON"})
+                return
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                await self._response(writer, 400, {"error": "invalid JSON-RPC message"})
+                if modern_transport:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request"}})
+                else:
+                    await self._response(writer, 400, {"error": "invalid JSON-RPC message"})
                 return
 
             request_params = message.get("params")
