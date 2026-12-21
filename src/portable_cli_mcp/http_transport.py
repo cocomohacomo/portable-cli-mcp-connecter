@@ -23,6 +23,33 @@ class MCPHTTPError(RuntimeError):
     pass
 
 
+def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]) -> str:
+    fingerprint = hashlib.sha256(json.dumps(
+        {"tool": tool_name, "arguments": arguments},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()[:16]
+    token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    return f"mcp-{token_fingerprint}-{rpc_id}-{fingerprint}"[:200]
+
+
+def _mcp_tool_result(payload: Any, server_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    if isinstance(payload, dict) and isinstance(payload.get("content"), list):
+        result = dict(payload)
+        if server_meta is not None:
+            result.setdefault("_meta", server_meta)
+        return result
+    value = payload if isinstance(payload, dict) else {"value": payload}
+    state = value.get("run", {}).get("state")
+    result = {
+        "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+        "structuredContent": value,
+        "isError": state in ("failed", "cancelled", "unknown"),
+    }
+    if server_meta is not None:
+        result["_meta"] = server_meta
+    return result
+
+
 class MCPStreamableHTTPServer:
     def __init__(
         self,
@@ -425,11 +452,16 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "arguments must be an object"}})
                 return
-            request_id = arguments.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                    "error": {"code": -32602, "message": "tools/call requires request_id"}})
-                return
+            if "request_id" in arguments and "arguments" in arguments:
+                gateway_arguments = arguments
+                request_id = gateway_arguments.get("request_id")
+                if not isinstance(request_id, str) or not request_id:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                        "error": {"code": -32602, "message": "invalid request_id"}})
+                    return
+            else:
+                request_id = _mcp_request_id(token, rpc_id, tool_name, arguments)
+                gateway_arguments = {"request_id": request_id, "arguments": arguments}
             extension = meta.get("portable-cli-mcp", {})
             if not isinstance(extension, dict) or not isinstance(extension.get("stream", False), bool):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
@@ -449,7 +481,7 @@ class MCPStreamableHTTPServer:
                 await notifications.put(notification)
 
             task = asyncio.create_task(self.gateway.call_tool(
-                token, provider, capability, arguments,
+                token, provider, capability, gateway_arguments,
                 progress_token=progress_token,
                 stream=extension.get("stream", False),
                 event_publisher=publish if use_sse else None,
@@ -480,12 +512,8 @@ class MCPStreamableHTTPServer:
                         await writer.drain()
                     try:
                         payload = await task
-                        response = {"jsonrpc": "2.0", "id": rpc_id, "result": {
-                            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                            "structuredContent": payload,
-                            "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
-                            "_meta": server_meta,
-                        }}
+                        response = {"jsonrpc": "2.0", "id": rpc_id,
+                            "result": _mcp_tool_result(payload, server_meta)}
                     except Exception:
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "error": {"code": -32603, "message": "tool execution failed"}}
@@ -511,11 +539,7 @@ class MCPStreamableHTTPServer:
                     "error": {"code": -32603, "message": "tool execution failed"}},
                     {"MCP-Protocol-Version": "2026-07-28"})
                 return
-            result = {
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                "structuredContent": payload,
-                "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
-            }
+            result = _mcp_tool_result(payload, server_meta)
         else:
             await self._response(writer, 404, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32601, "message": "method not found"}})
@@ -816,14 +840,19 @@ class MCPStreamableHTTPServer:
                 tool_arguments = params.get("arguments") or {}
                 if not isinstance(tool_arguments, dict):
                     raise ValueError("tools/call arguments must be an object")
-                internal_request_id = tool_arguments.get("request_id")
-                if not isinstance(internal_request_id, str) or not internal_request_id:
-                    raise ValueError("tools/call arguments require request_id")
+                if "request_id" in tool_arguments and "arguments" in tool_arguments:
+                    gateway_arguments = tool_arguments
+                    internal_request_id = gateway_arguments.get("request_id")
+                    if not isinstance(internal_request_id, str) or not internal_request_id:
+                        raise ValueError("invalid request_id")
+                else:
+                    internal_request_id = _mcp_request_id(token, rpc_id, name, tool_arguments)
+                    gateway_arguments = {"request_id": internal_request_id, "arguments": tool_arguments}
                 active_key = (session or "", json.dumps(rpc_id, separators=(",", ":")))
                 if active_key in self._active_calls:
                     raise ValueError("JSON-RPC request id is already active in this session")
                 task = asyncio.create_task(self.gateway.call_tool(
-                    token, provider, capability, tool_arguments,
+                    token, provider, capability, gateway_arguments,
                     progress_token=progress_token,
                     stream=stream_requested,
                     event_publisher=publish_to_session if progress_token is not None else None,
@@ -853,11 +882,7 @@ class MCPStreamableHTTPServer:
                 finally:
                     if self._active_calls.get(active_key) is active_call:
                         self._active_calls.pop(active_key, None)
-                result = {
-                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                    "structuredContent": payload,
-                    "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
-                }
+                result = _mcp_tool_result(payload)
             else:
                 await self._response(
                     writer, 400,

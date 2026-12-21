@@ -98,17 +98,7 @@ class MCPGatewayService:
                 tools.append({
                     "name": _tool_name(provider.provider_id, capability.capability_id),
                     "description": capability.description or capability.title,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
-                            "session_id": {"type": ["string", "null"]},
-                            "timeout_seconds": {"type": "number", "minimum": 0.05, "maximum": 3600},
-                            "arguments": dict(capability.input_schema),
-                        },
-                        "required": ["request_id", "arguments"],
-                        "additionalProperties": False,
-                    },
+                    "inputSchema": dict(capability.input_schema),
                 })
         return sorted(tools, key=lambda item: item["name"])
 

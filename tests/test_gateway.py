@@ -64,7 +64,8 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_catalog_exposes_only_available_authorized_capabilities(self):
         tools = self.gateway.list_tools("valid")
         self.assertEqual([tool["name"] for tool in tools], ["demo__session__send"])
-        self.assertEqual(tools[0]["inputSchema"]["properties"]["arguments"]["type"], "object")
+        self.assertEqual(tools[0]["inputSchema"]["properties"]["prompt"]["type"], "string")
+        self.assertNotIn("request_id", tools[0]["inputSchema"]["properties"])
 
     async def test_invocation_requires_scope_and_uses_durable_bridge(self):
         with self.assertRaises(GatewayAuthorizationError):
