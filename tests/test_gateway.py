@@ -107,6 +107,7 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
             [
                 "notifications/message", "notifications/progress",
                 "notifications/message", "notifications/progress",
+                "notifications/message",
             ],
         )
         self.assertEqual(
@@ -115,6 +116,10 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             notifications[2]["params"]["data"]["event_type"], "message.completed"
         )
+        self.assertEqual(
+            notifications[-1]["params"]["data"]["event_type"], "run.terminal"
+        )
+        self.assertEqual(notifications[-1]["params"]["data"]["state"], "succeeded")
 
     async def test_duplicate_stream_does_not_republish_historical_events(self):
         notifications = []
