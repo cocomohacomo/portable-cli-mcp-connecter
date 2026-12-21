@@ -278,7 +278,7 @@ class MCPStreamableHTTPServer:
                 if visible and last_event_id < visible[0][0] - 1:
                     await self._response(writer, 409, {"error": "event replay window expired"})
                     return
-                if visible and last_event_id > visible[-1][0]:
+                if last_event_id > self._session_event_ids.get(session, 0):
                     await self._response(writer, 400, {"error": "Last-Event-ID is ahead of this session"})
                     return
                 await self._sse_stream(writer, last_event_id, token, session)
@@ -327,6 +327,9 @@ class MCPStreamableHTTPServer:
 
             method_name = message.get("method")
             params = message.get("params") or {}
+            if not isinstance(params, dict):
+                await self._response(writer, 400, {"error": "JSON-RPC params must be an object"})
+                return
             rpc_id = message.get("id")
             session = headers.get("mcp-session-id")
             response_headers = {
