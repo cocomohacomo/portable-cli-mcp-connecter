@@ -135,7 +135,11 @@ class SessionEventBridge:
             raise BridgeError("request provider does not match persisted run")
         if run["state"] in ("succeeded", "failed", "cancelled", "unknown"):
             return run
-        confirmed = await self.adapters.cancel(provider_id, request_id)
+        try:
+            confirmed = await self.adapters.cancel(provider_id, request_id)
+        except BaseException as exc:
+            self._mark_unknown(run["run_id"], "cancellation_request_outcome_unknown")
+            raise
         current = self.store.get_run(run["run_id"])
         if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
             return current
