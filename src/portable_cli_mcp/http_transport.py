@@ -45,6 +45,7 @@ class MCPStreamableHTTPServer:
         self._session_event_ids: dict[str, int] = {}
         self._event_condition = asyncio.Condition()
         self._sse_writers: set[asyncio.StreamWriter] = set()
+        self._active_calls: dict[tuple[str, str], dict[str, Any]] = {}
 
     async def start(self) -> None:
         if self._server is not None:
@@ -62,6 +63,14 @@ class MCPStreamableHTTPServer:
             self._server = None
         async with self._event_condition:
             self._event_condition.notify_all()
+        active = tuple(self._active_calls.values())
+        self._active_calls.clear()
+        for call in active:
+            task = call["task"]
+            if not task.done():
+                task.cancel()
+        if active:
+            await asyncio.gather(*(call["task"] for call in active), return_exceptions=True)
         self._sessions.clear()
         self._events.clear()
         self._session_event_ids.clear()
@@ -350,6 +359,51 @@ class MCPStreamableHTTPServer:
             elif method_name == "notifications/initialized":
                 await self._response(writer, 202)
                 return
+            elif method_name == "notifications/cancelled":
+                target_id = params.get("requestId")
+                if isinstance(target_id, bool) or not isinstance(target_id, (str, int)):
+                    raise ValueError("notifications/cancelled requires a string or integer requestId")
+                active_key = (session or "", json.dumps(target_id, separators=(",", ":")))
+                active = self._active_calls.get(active_key)
+                if active is not None:
+                    task = active["task"]
+                    outcome = None
+                    try:
+                        outcome = await self.gateway.cancel_tool(
+                            token,
+                            active["provider"],
+                            active["capability"],
+                            active["request_id"],
+                        )
+                    except Exception:
+                        # The provider's cancellation outcome is uncertain. The
+                        # running task is still stopped locally and its bridge
+                        # records UNKNOWN unless a terminal state already won.
+                        pass
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    if outcome is not None:
+                        try:
+                            await self.publish_event({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/message",
+                                "params": {
+                                    "level": "warning" if outcome["state"] == "unknown" else "info",
+                                    "logger": "portable-cli-mcp",
+                                    "data": {
+                                        "event_type": "run.cancellation",
+                                        "request_id": active["request_id"],
+                                        "state": outcome["state"],
+                                        "error_code": outcome.get("error_code"),
+                                    },
+                                },
+                            }, token=token, session_id=session or "")
+                        except Exception:
+                            pass
+                await self._response(writer, 202)
+                return
             elif method_name == "ping":
                 result = {}
             elif method_name == "tools/list":
@@ -374,12 +428,35 @@ class MCPStreamableHTTPServer:
                     await self.publish_event(
                         notification, token=token, session_id=session or ""
                     )
-                payload = await self.gateway.call_tool(
-                    token, provider, capability, params.get("arguments") or {},
+                if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int)):
+                    raise ValueError("tools/call requires a string or integer JSON-RPC id")
+                tool_arguments = params.get("arguments") or {}
+                if not isinstance(tool_arguments, dict):
+                    raise ValueError("tools/call arguments must be an object")
+                internal_request_id = tool_arguments.get("request_id")
+                if not isinstance(internal_request_id, str) or not internal_request_id:
+                    raise ValueError("tools/call arguments require request_id")
+                active_key = (session or "", json.dumps(rpc_id, separators=(",", ":")))
+                if active_key in self._active_calls:
+                    raise ValueError("JSON-RPC request id is already active in this session")
+                task = asyncio.create_task(self.gateway.call_tool(
+                    token, provider, capability, tool_arguments,
                     progress_token=progress_token,
                     stream=stream_requested,
                     event_publisher=publish_to_session if progress_token is not None else None,
-                )
+                ))
+                active_call = {
+                    "task": task,
+                    "provider": provider,
+                    "capability": capability,
+                    "request_id": internal_request_id,
+                }
+                self._active_calls[active_key] = active_call
+                try:
+                    payload = await task
+                finally:
+                    if self._active_calls.get(active_key) is active_call:
+                        self._active_calls.pop(active_key, None)
                 result = {
                     "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                     "structuredContent": payload,
