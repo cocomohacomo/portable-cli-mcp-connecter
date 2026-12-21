@@ -140,7 +140,10 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             "params": {
                 "name": "demo__session__send",
                 "arguments": {"request_id": "http-stream", "arguments": {}},
-                "_meta": {"progressToken": "progress-http"},
+                "_meta": {
+                    "progressToken": "progress-http",
+                    "portable-cli-mcp": {"stream": True},
+                },
             },
         }
         response_reader, response_writer, post_status, post_headers = await self.request(
