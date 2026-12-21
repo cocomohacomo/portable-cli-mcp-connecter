@@ -220,12 +220,12 @@ class MCPStreamableHTTPServer:
         """Handle the stateless 2026-07-28 Streamable HTTP profile."""
         rpc_id = message.get("id")
         method_name = message.get("method")
-        params = message.get("params") or {}
+        params = message.get("params", {})
         if not isinstance(params, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32600, "message": "params must be an object"}})
             return
-        meta = params.get("_meta") or {}
+        meta = params.get("_meta", {})
         if not isinstance(meta, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32600, "message": "params._meta must be an object"}})
@@ -283,7 +283,7 @@ class MCPStreamableHTTPServer:
                 return
             provider, capability = tool_name.split("__", 1)
             capability = capability.replace("__", ".")
-            arguments = params.get("arguments") or {}
+            arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "arguments must be an object"}})
@@ -293,12 +293,18 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "tools/call requires request_id"}})
                 return
-            extension = meta.get("portable-cli-mcp") or {}
+            extension = meta.get("portable-cli-mcp", {})
             if not isinstance(extension, dict) or not isinstance(extension.get("stream", False), bool):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "invalid portable-cli-mcp metadata"}})
                 return
             progress_token = meta.get("progressToken")
+            if progress_token is not None and (
+                isinstance(progress_token, bool) or not isinstance(progress_token, (str, int))
+            ):
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "invalid progressToken"}})
+                return
             use_sse = progress_token is not None or extension.get("stream", False)
             notifications: asyncio.Queue = asyncio.Queue(maxsize=64)
 
@@ -355,7 +361,13 @@ class MCPStreamableHTTPServer:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
                 return
-            payload = await task
+            try:
+                payload = await task
+            except Exception:
+                await self._response(writer, 200, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32603, "message": "tool execution failed"}},
+                    {"MCP-Protocol-Version": "2026-07-28"})
+                return
             result = {
                 "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                 "structuredContent": payload,
