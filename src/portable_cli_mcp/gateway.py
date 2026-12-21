@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+import math
 from typing import Any, Awaitable, Callable, Mapping
 
 from .store import StoreError
@@ -146,6 +147,8 @@ class MCPGatewayService:
         if progress_token is not None:
             if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int, float)):
                 raise ValueError("progressToken must be a string or number")
+            if isinstance(progress_token, float) and not math.isfinite(progress_token):
+                raise ValueError("progressToken must be finite")
             try:
                 self.bridge.store.get_run_by_request_id(request_id)
                 duplicate = True
