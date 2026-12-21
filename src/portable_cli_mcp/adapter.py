@@ -131,10 +131,10 @@ class AdapterHost:
             provider_id = adapter.provider_id
             if provider_id in self._adapters:
                 raise AdapterError(f"Adapter already registered: {provider_id}")
-            detected = await adapter.detect_capabilities()
-            if detected.provider_id != provider_id:
-                raise AdapterError("Adapter provider_id does not match detected capability manifest")
             try:
+                detected = await adapter.detect_capabilities()
+                if detected.provider_id != provider_id:
+                    raise AdapterError("Adapter provider_id does not match detected capability manifest")
                 await adapter.start()
                 self.capabilities.register(detected)
                 self._adapters[provider_id] = adapter
