@@ -94,7 +94,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         return headers["mcp-session-id"]
 
 
-    async def test_2026_stateless_ping_requires_protocol_and_method_headers(self):
+    async def test_2026_server_discover_requires_protocol_and_method_headers(self):
         body = {
             "jsonrpc": "2.0", "id": "modern-ping", "method": "server/discover",
             "params": {"_meta": {
@@ -155,6 +155,75 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         response = json.loads(await reader.readexactly(int(headers["content-length"])))
         self.assertEqual(int(head.split(b" ", 2)[1]), 400)
         self.assertEqual(response["error"]["code"], -32020)
+        writer.close()
+        await writer.wait_closed()
+
+
+    async def test_2026_subscriptions_listen_acknowledges_supported_subset(self):
+        body = {
+            "jsonrpc": "2.0", "id": "listen-1", "method": "subscriptions/listen",
+            "params": {
+                "notifications": {"toolsListChanged": True, "resourcesListChanged": True},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        }
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: keep-alive\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        self.assertIn(b"text/event-stream", head)
+        frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 3)
+        data = next(line[6:] for line in frame.decode().split("\n") if line.startswith("data: "))
+        acknowledgement = json.loads(data)
+        self.assertEqual(acknowledgement["method"], "notifications/subscriptions/acknowledged")
+        self.assertEqual(
+            acknowledgement["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            "listen-1",
+        )
+        self.assertEqual(acknowledgement["params"]["notifications"], {})
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_2026_unsupported_version_uses_reserved_error_code(self):
+        body = {
+            "jsonrpc": "2.0", "id": 31, "method": "server/discover",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-08-01",
+                "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }},
+        }
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-08-01\r\nMcp-Method: server/discover\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        headers = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.lower()] = value.strip()
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertEqual(int(head.split(b" ", 2)[1]), 400)
+        self.assertEqual(response["error"]["code"], -32022)
+        self.assertEqual(response["error"]["data"]["requested"], "2026-08-01")
         writer.close()
         await writer.wait_closed()
 
