@@ -10,7 +10,6 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, discover_portable_root, initialize_layout, load_config
-from .store import StateStore
 from .runtime import Runtime
 
 
@@ -52,11 +51,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
-
 async def _supervise(runtime: Runtime) -> None:
     import signal
 
@@ -74,3 +68,7 @@ async def _supervise(runtime: Runtime) -> None:
     finally:
         backup = await runtime.stop()
         print(json.dumps({"state": "stopped", "backup": str(backup)}, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
