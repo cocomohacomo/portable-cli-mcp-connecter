@@ -13,6 +13,14 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"adapters": {"claude": "claude -p"}})
 
+    def test_validates_native_worker_provider_configuration(self):
+        config = RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"model": "sonnet"}}}})
+        self.assertEqual(config.workers["claude"]["options"]["model"], "sonnet")
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"unknown": {"options": {}}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"ipc_secret": "must-not-be-configured"}}})
+
     def test_initialize_and_load_default_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
