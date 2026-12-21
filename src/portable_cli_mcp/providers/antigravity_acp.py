@@ -301,7 +301,18 @@ class AntigravityACPAdapter:
             session_id = request.session_id or request.payload.get("session_id")
             if not isinstance(session_id, str) or not session_id:
                 raise ValueError("session_id is required")
-            result = await client.request("session/fork", {"sessionId": session_id, "mcpServers": []})
+            from pathlib import Path
+            fork_params = {
+                "sessionId": session_id,
+                "cwd": str(Path(self.workspace).expanduser().resolve()),
+                "mcpServers": [],
+            }
+            cursor_id = request.payload.get("cursor_id")
+            if cursor_id is not None:
+                if not isinstance(cursor_id, str) or not cursor_id:
+                    raise ValueError("cursor_id must be a non-empty string")
+                fork_params["cursorId"] = cursor_id
+            result = await client.request("session/fork", fork_params)
             new_id = result.get("sessionId")
             if new_id:
                 self._sessions.add(str(new_id))
