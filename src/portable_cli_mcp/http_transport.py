@@ -26,7 +26,7 @@ class MCPStreamableHTTPServer:
                  token_validator: Callable[[str], bool] | None = None) -> None:
         if host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("MCP HTTP must bind to loopback; remote access requires a secured tunnel")
-        if not 1 <= port <= 65535:
+        if not 0 <= port <= 65535:
             raise ValueError("port must be 1..65535")
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
