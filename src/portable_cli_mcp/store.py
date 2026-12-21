@@ -275,6 +275,12 @@ class StateStore:
         with self._lock, self._connection() as db:
             return [row[0] for row in db.execute("PRAGMA integrity_check").fetchall()]
 
+    def checkpoint(self) -> tuple[int, int, int]:
+        """Checkpoint the WAL before safe USB removal."""
+        with self._lock, self._connection() as db:
+            row = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return int(row[0]), int(row[1]), int(row[2])
+
     def backup(self, destination: str | Path) -> Path:
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
