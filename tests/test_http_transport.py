@@ -54,7 +54,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.server.close()
 
-    async def request(self, method, body=None, *, session=None, accept="application/json",
+    async def request(self, method, body=None, *, session=None, accept="application/json, text/event-stream",
                       last_event_id=None):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         raw = b"" if body is None else json.dumps(body).encode("utf-8")
@@ -159,7 +159,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
             "Accept: application/json, text/event-stream\r\n"
             "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
-            "Mcp-Name: demo__session__send\r\n"
+            "Mcp-Name: =?base64?ZGVtb19fc2Vzc2lvbl9fc2VuZA==?=\r\n"
             f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
         ).encode() + raw)
         await writer.drain()
@@ -191,19 +191,18 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
-    async def test_post_can_negotiate_single_event_sse_response(self):
+    async def test_post_requires_both_accept_types_and_returns_json_for_simple_request(self):
         session = await self.initialize()
         reader, writer, status, headers = await self.request(
             "POST",
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             session=session,
-            accept="text/event-stream",
+            accept="application/json, text/event-stream",
         )
         self.assertEqual(status, 200)
-        self.assertEqual(headers["content-type"], "text/event-stream")
-        frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 3)
-        self.assertIn(b"event: message", frame)
-        self.assertIn(b'"id":2', frame)
+        self.assertEqual(headers["content-type"], "application/json")
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertEqual(response["id"], 2)
         writer.close()
         await writer.wait_closed()
 

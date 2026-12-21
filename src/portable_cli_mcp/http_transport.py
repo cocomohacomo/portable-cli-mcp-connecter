@@ -6,6 +6,8 @@ SSE replay is bounded to the most recent 512 published JSON-RPC messages.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import secrets
@@ -213,6 +215,23 @@ class MCPStreamableHTTPServer:
         writer.write(head.encode("ascii") + body)
         await writer.drain()
 
+    @staticmethod
+    def _decode_mcp_name(value: str) -> str:
+        """Decode the 2026 MCP Base64 sentinel or validate a plain header value."""
+        if value.startswith("=?base64?") and value.endswith("?="):
+            encoded = value[len("=?base64?"):-2]
+            try:
+                return base64.b64decode(encoded, validate=True).decode("utf-8")
+            except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError("invalid Base64-encoded Mcp-Name") from exc
+        try:
+            value.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Mcp-Name must use Base64 sentinel for non-ASCII values") from exc
+        if value != value.strip() or any(ord(char) < 0x20 or ord(char) > 0x7e for char in value):
+            raise ValueError("Mcp-Name contains invalid header characters")
+        return value
+
     async def _handle_2026_request(
         self, writer: asyncio.StreamWriter, message: dict[str, Any],
         headers: dict[str, str], token: str,
@@ -251,7 +270,11 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "tools/call requires params.name"}})
                 return
-            if headers.get("mcp-name") != name:
+            try:
+                header_name = self._decode_mcp_name(headers.get("mcp-name", ""))
+            except ValueError:
+                header_name = None
+            if header_name != name:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32020, "message": "HeaderMismatch: Mcp-Name"}})
                 return
@@ -508,8 +531,8 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"error": "Content-Type must be application/json"})
                 return
             accept = headers.get("accept", "application/json")
-            if "application/json" not in accept and "text/event-stream" not in accept:
-                await self._response(writer, 406, {"error": "Accept must include application/json or text/event-stream"})
+            if "application/json" not in accept or "text/event-stream" not in accept:
+                await self._response(writer, 406, {"error": "Accept must include application/json and text/event-stream"})
                 return
 
             try:
