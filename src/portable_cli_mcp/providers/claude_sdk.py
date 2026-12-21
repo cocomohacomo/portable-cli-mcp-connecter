@@ -111,6 +111,64 @@ class ClaudeAgentSDKAdapter:
         return self._client
 
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
+        if request.operation == "session.list":
+            if not self._started or self._sdk is None:
+                raise AdapterError("Claude Agent SDK adapter is not started")
+            limit = request.payload.get("limit")
+            offset = request.payload.get("offset", 0)
+            include_worktrees = request.payload.get("include_worktrees", True)
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+                raise ValueError("limit must be a non-negative integer")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError("offset must be a non-negative integer")
+            if not isinstance(include_worktrees, bool):
+                raise ValueError("include_worktrees must be a boolean")
+            directory = request.payload.get("directory", self.cwd)
+            if directory is not None and not isinstance(directory, str):
+                raise ValueError("directory must be a string or null")
+            sessions = await asyncio.to_thread(
+                self._sdk.list_sessions,
+                directory=directory,
+                limit=limit,
+                offset=offset,
+                include_worktrees=include_worktrees,
+            )
+            return AdapterResult(
+                request.request_id, "completed",
+                {"sessions": [_plain(item) for item in sessions],
+                 "limit": limit, "offset": offset},
+            )
+        if request.operation == "session.fork":
+            if not self._started or self._sdk is None:
+                raise AdapterError("Claude Agent SDK adapter is not started")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            up_to_message_id = request.payload.get("up_to_message_id")
+            title = request.payload.get("title")
+            if up_to_message_id is not None and not isinstance(up_to_message_id, str):
+                raise ValueError("up_to_message_id must be a string")
+            if title is not None and not isinstance(title, str):
+                raise ValueError("title must be a string")
+            directory = request.payload.get("directory", self.cwd)
+            if directory is not None and not isinstance(directory, str):
+                raise ValueError("directory must be a string or null")
+            forked = await asyncio.to_thread(
+                self._sdk.fork_session,
+                session_id,
+                directory=directory,
+                up_to_message_id=up_to_message_id,
+                title=title,
+            )
+            forked_id = getattr(forked, "session_id", None)
+            if not isinstance(forked_id, str) or not forked_id:
+                raise AdapterError("Claude SDK fork_session returned no session_id")
+            return AdapterResult(
+                request.request_id, "completed",
+                {"forked": True, "source_session_id": session_id,
+                 "session_id": forked_id},
+                forked_id,
+            )
         if request.operation == "session.resume":
             session_id = request.session_id or request.payload.get("session_id")
             if not isinstance(session_id, str) or not session_id:
