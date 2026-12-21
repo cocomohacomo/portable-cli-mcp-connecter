@@ -55,10 +55,19 @@ class SessionEventBridge:
                     "usage": dict(result.usage),
                 },
             )
-            final = self.store.transition(
-                run["run_id"], "succeeded",
-                provider_session_id=result.provider_session_id,
-            )
+            current = self.store.get_run(run["run_id"])
+            if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
+                return current, result, True
+            try:
+                final = self.store.transition(
+                    run["run_id"], "succeeded",
+                    provider_session_id=result.provider_session_id,
+                )
+            except Exception:
+                current = self.store.get_run(run["run_id"])
+                if current["state"] not in ("succeeded", "failed", "cancelled", "unknown"):
+                    raise
+                final = current
             return final, result, True
         except asyncio.CancelledError:
             self._mark_unknown(run["run_id"], "bridge_cancelled")
@@ -95,7 +104,14 @@ class SessionEventBridge:
                     },
                 )
                 yield stored
-            self.store.transition(run["run_id"], "succeeded")
+            current = self.store.get_run(run["run_id"])
+            if current["state"] not in ("succeeded", "failed", "cancelled", "unknown"):
+                try:
+                    self.store.transition(run["run_id"], "succeeded")
+                except Exception:
+                    current = self.store.get_run(run["run_id"])
+                    if current["state"] not in ("succeeded", "failed", "cancelled", "unknown"):
+                        raise
         except asyncio.CancelledError:
             self._mark_unknown(run["run_id"], "stream_cancelled")
             raise
@@ -113,13 +129,28 @@ class SessionEventBridge:
         if run["state"] in ("succeeded", "failed", "cancelled", "unknown"):
             return run
         confirmed = await self.adapters.cancel(provider_id, request_id)
+        current = self.store.get_run(run["run_id"])
+        if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
+            return current
         if confirmed:
-            return self.store.transition(run["run_id"], "cancelled")
+            try:
+                return self.store.transition(run["run_id"], "cancelled")
+            except Exception:
+                current = self.store.get_run(run["run_id"])
+                if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
+                    return current
+                raise
         # A negative/ambiguous cancellation acknowledgement is not proof that
         # the provider operation stopped. Mark it unknown; never replay it.
-        return self.store.transition(
-            run["run_id"], "unknown", error_code="cancellation_unconfirmed"
-        )
+        try:
+            return self.store.transition(
+                run["run_id"], "unknown", error_code="cancellation_unconfirmed"
+            )
+        except Exception:
+            current = self.store.get_run(run["run_id"])
+            if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
+                return current
+            raise
 
     def _find_run(self, request_id: str) -> dict[str, Any]:
         with self.store._connection() as db:
