@@ -8,7 +8,7 @@ from portable_cli_mcp.adapter import (
     AdapterRequest,
     AdapterResult,
 )
-from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
+from portable_cli_mcp.capabilities import Capability, CapabilityStatus, CapabilityUnavailable, ProviderCapabilities
 
 
 class FakeAdapter:
@@ -52,7 +52,7 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
     async def test_invoke_requires_detected_available_capability(self):
         host = AdapterHost()
         await host.start_adapter(FakeAdapter(CapabilityStatus.UNKNOWN))
-        with self.assertRaises(Exception):
+        with self.assertRaises(CapabilityUnavailable):
             await host.invoke("fake", AdapterRequest("r1", "session.send"))
         await host.close()
 
@@ -69,6 +69,24 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
         events = [event async for event in host.stream("fake", AdapterRequest("r1", "session.send"))]
         self.assertEqual([event.sequence for event in events], [0, 1])
         await host.close()
+
+    async def test_failed_start_closes_partial_adapter(self):
+        class BrokenAdapter(FakeAdapter):
+            async def start(self):
+                raise RuntimeError("startup failed")
+
+        host = AdapterHost()
+        adapter = BrokenAdapter()
+        with self.assertRaises(RuntimeError):
+            await host.start_adapter(adapter)
+        self.assertTrue(adapter.closed)
+        self.assertEqual(host.capabilities.list_providers(), ())
+
+    async def test_closed_host_rejects_new_adapter(self):
+        host = AdapterHost()
+        await host.close()
+        with self.assertRaises(Exception):
+            await host.start_adapter(FakeAdapter())
 
     async def test_close_unregisters_provider(self):
         host = AdapterHost()
