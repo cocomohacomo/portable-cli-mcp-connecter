@@ -109,7 +109,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
             "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
             "Accept: application/json, text/event-stream\r\n"
-            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ping\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n"
             f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
         ).encode() + raw)
         await writer.drain()
@@ -142,7 +142,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
             "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
             "Accept: application/json, text/event-stream\r\n"
-            "Mcp-Method: ping\r\n"
+            "Mcp-Method: server/discover\r\n"
             f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
         ).encode() + raw)
         await writer.drain()
@@ -396,7 +396,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             writer.write((
                 f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                 "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
-                "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ping\r\n"
+                "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n"
                 f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
             ).encode() + raw)
             await writer.drain()
