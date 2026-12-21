@@ -120,6 +120,7 @@ class MCPGatewayService:
         arguments: Mapping[str, Any],
         *,
         progress_token: str | int | float | None = None,
+        stream: bool = False,
         event_publisher: EventPublisher | None = None,
     ) -> dict[str, Any]:
         if not access_token:
@@ -144,7 +145,11 @@ class MCPGatewayService:
             session_id=arguments.get("session_id"),
             timeout_seconds=arguments.get("timeout_seconds"),
         )
-        if progress_token is not None:
+        if not isinstance(stream, bool):
+            raise ValueError("stream must be a boolean")
+        if stream and progress_token is None:
+            raise ValueError("stream mode requires an MCP progressToken")
+        if stream:
             if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int, float)):
                 raise ValueError("progressToken must be a string or number")
             if isinstance(progress_token, float) and not math.isfinite(progress_token):
@@ -216,6 +221,33 @@ class MCPGatewayService:
             }
 
         run, result, created = await self.bridge.execute(provider_id, request)
+        if event_publisher is not None and progress_token is not None and created:
+            try:
+                await event_publisher({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {
+                        "level": "info" if run["state"] == "succeeded" else "warning",
+                        "logger": "portable-cli-mcp",
+                        "data": {
+                            "run_id": run["run_id"],
+                            "event_type": "run.terminal",
+                            "state": run["state"],
+                            "error_code": run.get("error_code"),
+                        },
+                    },
+                })
+                await event_publisher({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": progress_token,
+                        "progress": 1,
+                        "message": run["state"],
+                    },
+                })
+            except Exception:
+                pass
         return {
             "run": run,
             "duplicate": not created,
