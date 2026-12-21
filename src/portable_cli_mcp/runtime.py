@@ -12,6 +12,7 @@ from .supervisor import ChildSpec, Supervisor
 from .capabilities import CapabilityRegistry
 from .adapter import AdapterHost
 from .bridge import SessionEventBridge
+from .security import TokenBroker, ApprovalBroker
 
 
 class Runtime:
@@ -29,6 +30,8 @@ class Runtime:
         self.capabilities.restore_from_store(self.store, stale=True)
         self.adapter_host = AdapterHost(store=self.store, capabilities=self.capabilities)
         self.bridge = SessionEventBridge(self.store, self.adapter_host)
+        self.token_broker = TokenBroker(self.data_dir / "security.sqlite3")
+        self.approval_broker = ApprovalBroker(self.data_dir / "security.sqlite3")
         specs = [
             ChildSpec(name=name, argv=tuple(argv), cwd=self.root)
             for name, argv in self.config.adapters.items()
