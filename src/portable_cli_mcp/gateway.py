@@ -65,12 +65,6 @@ class MCPGatewayService:
                         "required": ["request_id", "arguments"],
                         "additionalProperties": False,
                     },
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": False,
-                        "idempotentHint": False,
-                        "openWorldHint": True,
-                    },
                 })
         return sorted(tools, key=lambda item: item["name"])
 
