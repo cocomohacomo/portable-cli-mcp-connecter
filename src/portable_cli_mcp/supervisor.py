@@ -131,8 +131,20 @@ class Supervisor:
                 status.pid = None
                 self._child_pids.pop(spec.name, None)
                 if guardian is not None and guardian.returncode is None:
-                    guardian.kill()
-                    await guardian.wait()
+                    # EOF asks the guardian to reap its adapter before we force-kill it.
+                    if guardian.stdin is not None:
+                        guardian.stdin.close()
+                    try:
+                        await asyncio.wait_for(guardian.wait(), timeout=self._grace + 2.0)
+                    except TimeoutError:
+                        child_pid = self._child_pids.get(spec.name)
+                        if child_pid is not None and os.name != "nt":
+                            try:
+                                os.killpg(child_pid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                pass
+                        guardian.kill()
+                        await guardian.wait()
                 self._processes.pop(spec.name, None)
                 if self._stopping.is_set():
                     status.state = "stopped"
