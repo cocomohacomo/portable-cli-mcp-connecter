@@ -84,11 +84,11 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 "startup_payload": {"provider_id": "fake", "ipc_secret": "x" * 48},
                 "startup_timeout": 5,
                 "shutdown_grace_seconds": 2,
-            }) + "\\n").encode())
+            }) + "\n").encode())
             await guardian.stdin.drain()
             ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
             self.assertTrue(ready["ready"])
-            guardian.stdin.write(b"STOP\\n")
+            guardian.stdin.write(b"STOP\n")
             await guardian.stdin.drain()
             await asyncio.wait_for(guardian.wait(), timeout=5)
             self.assertEqual(guardian.returncode, 0)
