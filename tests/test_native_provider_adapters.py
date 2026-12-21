@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from portable_cli_mcp.capabilities import CapabilityStatus
 from portable_cli_mcp.providers.antigravity_acp import ACPStdioClient, AntigravityACPAdapter
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
-from portable_cli_mcp.adapter import AdapterRequest
+from portable_cli_mcp.adapter import AdapterError, AdapterRequest
 
 
 class NativeAdapterTests(unittest.TestCase):
@@ -116,7 +116,7 @@ class NativeAdapterTests(unittest.TestCase):
             unsupported._started = True
             unsupported._agent_capabilities = {}
             unsupported.client = ACPStdioClient()
-            with self.assertRaises(Exception):
+            with self.assertRaises(AdapterError):
                 await unsupported.invoke(AdapterRequest("list-no", "session.list", {}))
         asyncio.run(run())
 
