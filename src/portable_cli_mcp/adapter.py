@@ -134,6 +134,7 @@ class AdapterHost:
             raise ValueError("max_concurrency must be between 1 and 64")
         self._adapters: dict[str, NativeAdapter] = {}
         self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._cancelled_requests: set[str] = set()
         self._max_concurrency = max_concurrency
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
@@ -173,6 +174,8 @@ class AdapterHost:
         async with semaphore:
             if self._closed:
                 raise AdapterUnavailable("AdapterHost is closed")
+            if request.request_id in self._cancelled_requests:
+                raise AdapterUnavailable("request was cancelled before adapter execution")
             self.capabilities.resolve(provider_id, request.operation, require_available=True)
             health = await adapter.health()
             if not health.ready:
@@ -196,6 +199,8 @@ class AdapterHost:
         async with semaphore:
             if self._closed:
                 raise AdapterUnavailable("AdapterHost is closed")
+            if request.request_id in self._cancelled_requests:
+                raise AdapterUnavailable("request was cancelled before adapter streaming")
             self.capabilities.resolve(provider_id, request.operation, require_available=True)
             health = await adapter.health()
             if not health.ready:
@@ -224,13 +229,17 @@ class AdapterHost:
         adapter = self._adapters.get(provider_id)
         if adapter is None:
             raise AdapterUnavailable(provider_id)
+        self._cancelled_requests.add(request_id)
         return await adapter.cancel(request_id)
+
+    def release_request(self, request_id: str) -> None:
+        self._cancelled_requests.discard(request_id)
 
     async def health(self) -> dict[str, AdapterHealth]:
         if self._closed:
             return {}
         result: dict[str, AdapterHealth] = {}
-        for provider_id, adapter in self._adapters.items():
+        for provider_id, adapter in tuple(self._adapters.items()):
             result[provider_id] = await adapter.health()
         return result
 
