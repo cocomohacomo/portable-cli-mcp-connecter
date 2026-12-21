@@ -61,16 +61,21 @@ class TokenBroker:
                        (self._digest(token), token_id, json.dumps(normalized), now, expiry))
         return token, token_id
 
-    def authorize(self, token: str, scope: str) -> bool:
-        if not isinstance(token, str) or not token or not isinstance(scope, str):
+    def authenticate(self, token: str) -> bool:
+        if not isinstance(token, str) or not token:
             return False
         with self._connect() as db:
-            row = db.execute("SELECT scopes_json,expires_at,revoked_at FROM access_tokens WHERE token_hash=?",
+            row = db.execute("SELECT expires_at,revoked_at FROM access_tokens WHERE token_hash=?",
                              (self._digest(token),)).fetchone()
-        if row is None or row["revoked_at"] is not None:
+        return bool(row is not None and row["revoked_at"] is None and
+                    (row["expires_at"] is None or row["expires_at"] > time.time()))
+
+    def authorize(self, token: str, scope: str) -> bool:
+        if not isinstance(scope, str) or not self.authenticate(token):
             return False
-        if row["expires_at"] is not None and row["expires_at"] <= time.time():
-            return False
+        with self._connect() as db:
+            row = db.execute("SELECT scopes_json FROM access_tokens WHERE token_hash=?",
+                             (self._digest(token),)).fetchone()
         scopes = json.loads(row["scopes_json"])
         return scope in scopes or "*" in scopes or any(
             granted.endswith(":*") and scope.startswith(granted[:-1]) for granted in scopes
