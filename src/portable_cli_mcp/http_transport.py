@@ -53,6 +53,124 @@ def _mcp_tool_result(
     return result
 
 
+def _contains_mcp_header_annotation(value: Any) -> bool:
+    if isinstance(value, dict):
+        return "x-mcp-header" in value or any(
+            _contains_mcp_header_annotation(child) for child in value.values()
+        )
+    if isinstance(value, list):
+        return any(_contains_mcp_header_annotation(child) for child in value)
+    return False
+
+
+def _mcp_header_parameters(schema: Any) -> list[tuple[tuple[str, ...], str, dict[str, Any]]]:
+    """Collect valid x-mcp-header declarations reachable only via properties."""
+    if not isinstance(schema, dict):
+        return []
+    found: list[tuple[tuple[str, ...], str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    token_chars = "!#$%&'*+-.^_" + chr(96) + "|~"
+
+    def visit(node: Any, path: tuple[str, ...]) -> None:
+        if not isinstance(node, dict):
+            return
+        if "x-mcp-header" in node:
+            header_name = node["x-mcp-header"]
+            value_type = node.get("type")
+            if (
+                not path
+                or not isinstance(header_name, str)
+                or not header_name
+                or any(not (char.isascii() and (char.isalnum() or char in token_chars)) for char in header_name)
+                or header_name.lower() in seen
+                or value_type not in ("string", "integer", "boolean")
+            ):
+                raise ValueError("invalid x-mcp-header annotation")
+            if value_type == "integer":
+                for bound in ("minimum", "maximum"):
+                    if bound in node and (
+                        isinstance(node[bound], bool)
+                        or not isinstance(node[bound], int)
+                        or abs(node[bound]) > (2**53 - 1)
+                    ):
+                        raise ValueError("x-mcp-header integer bounds exceed JavaScript safe range")
+            seen.add(header_name.lower())
+            found.append((path, header_name, node))
+        for key, child in node.items():
+            if key == "x-mcp-header":
+                continue
+            if key == "properties" and isinstance(child, dict):
+                for property_name, property_schema in child.items():
+                    visit(property_schema, path + (property_name,))
+            elif _contains_mcp_header_annotation(child):
+                raise ValueError("x-mcp-header must be reachable only through properties")
+
+    visit(schema, ())
+    return found
+
+
+def _nested_argument(arguments: dict[str, Any], path: tuple[str, ...]) -> Any:
+    current: Any = arguments
+    for key in path:
+        if not isinstance(current, dict) or key not in current:
+            return None
+        current = current[key]
+    return current
+
+
+def _decode_mcp_header_value(value: str) -> str:
+    if value.startswith("=?base64?") and value.endswith("?="):
+        encoded = value[len("=?base64?"):-2]
+        try:
+            return base64.b64decode(encoded, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("invalid Base64 sentinel in Mcp-Param header") from exc
+    try:
+        value.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("non-ASCII Mcp-Param value requires Base64 sentinel") from exc
+    if value != value.strip() or any(
+        not (char == "\t" or 0x20 <= ord(char) <= 0x7E) for char in value
+    ):
+        raise ValueError("invalid characters in Mcp-Param header")
+    return value
+
+
+def _validate_mcp_parameter_headers(
+    schema: dict[str, Any], arguments: dict[str, Any], headers: dict[str, str]
+) -> None:
+    for path, name, property_schema in _mcp_header_parameters(schema):
+        header_key = f"mcp-param-{name}".lower()
+        present = _nested_argument(arguments, path)
+        header_value = headers.get(header_key)
+        if present is None:
+            if header_value is not None:
+                raise ValueError(f"unexpected {header_key} for absent/null argument")
+            continue
+        if header_value is None:
+            raise ValueError(f"missing {header_key} for parameter {'.'.join(path)}")
+        decoded = _decode_mcp_header_value(header_value)
+        kind = property_schema["type"]
+        if kind == "string":
+            if not isinstance(present, str) or decoded != present:
+                raise ValueError(f"{header_key} does not match body parameter")
+        elif kind == "integer":
+            if (
+                isinstance(present, bool) or not isinstance(present, int)
+                or abs(present) > (2**53 - 1)
+            ):
+                raise ValueError(f"{'.'.join(path)} must be a safe integer")
+            try:
+                matches = int(decoded, 10) == present
+            except ValueError:
+                matches = False
+            if not matches:
+                raise ValueError(f"{header_key} does not match body parameter")
+        elif kind == "boolean":
+            if not isinstance(present, bool) or decoded != ("true" if present else "false"):
+                raise ValueError(f"{header_key} does not match body parameter")
+
+
 class MCPStreamableHTTPServer:
     def __init__(
         self,
