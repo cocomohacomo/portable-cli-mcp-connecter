@@ -64,7 +64,7 @@ class FakeGateway:
 
 class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.server = MCPStreamableHTTPServer(FakeGateway(), port=0)
+        self.server = MCPStreamableHTTPServer(FakeGateway(), port=0, token_validator=lambda token: token == "secret")
         await self.server.start()
         self.port = self.server.sockets[0].getsockname()[1]
 
