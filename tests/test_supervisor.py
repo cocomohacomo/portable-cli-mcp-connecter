@@ -135,6 +135,59 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 child.wait()
 
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job Objects are Windows-only")
+    async def test_windows_job_close_terminates_descendant_tree(self):
+        import ctypes
+        import pathlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = pathlib.Path(directory) / "grandchild.pid"
+            child_code = (
+                "import pathlib,subprocess,sys,time; "
+                "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+                "pathlib.Path(" + repr(str(pid_file)) + ").write_text(str(p.pid)); "
+                "time.sleep(30)"
+            )
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", child_code,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004,
+            )
+            job = None
+            grandchild_handle = None
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            try:
+                job = _create_windows_kill_job(child.pid)
+                self.assertIsNotNone(job)
+                _resume_windows_primary_thread(child.pid)
+                for _ in range(250):
+                    if pid_file.exists():
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(pid_file.exists(), "descendant did not start")
+                grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+                grandchild_handle = kernel32.OpenProcess(0x00100000, False, grandchild_pid)
+                self.assertTrue(grandchild_handle, "could not open descendant process handle")
+                _close_windows_job(job)
+                job = None
+                await asyncio.wait_for(child.wait(), timeout=5)
+                wait_result = await asyncio.to_thread(
+                    kernel32.WaitForSingleObject, grandchild_handle, 5000
+                )
+                self.assertEqual(wait_result, 0, "Job close did not terminate descendant")
+            finally:
+                if job is not None:
+                    _close_windows_job(job)
+                if grandchild_handle:
+                    kernel32.CloseHandle(grandchild_handle)
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+
+
     @unittest.skipUnless(os.name == "nt", "Windows suspended process creation is Windows-only")
     async def test_windows_worker_is_suspended_until_job_assignment(self):
         import pathlib
