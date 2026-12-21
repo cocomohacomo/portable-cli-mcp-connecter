@@ -42,7 +42,10 @@ class Runtime:
             await self.supervisor.start()
             self._started = True
         except BaseException:
-            self.instance_lock.release()
+            try:
+                await self.supervisor.stop()
+            finally:
+                self.instance_lock.release()
             raise
 
     async def stop(self) -> Path:
