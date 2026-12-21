@@ -135,13 +135,13 @@ class ApprovalBroker:
             raise ValueError("approval timeout must be between 1 and 3600 seconds")
         approval_id = secrets.token_urlsafe(18)
         now = time.time()
-        with sqlite3.connect(self.path) as db:
+        with self._connect() as db:
             db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,NULL,NULL)",
                        (approval_id, provider, request_id, json.dumps(redact_sensitive(details), ensure_ascii=False),
                         "pending", now, now + timeout))
         deadline = now + timeout
         while time.time() < deadline:
-            with sqlite3.connect(self.path) as db:
+            with self._connect() as db:
                 row = db.execute("SELECT state,decision_json,expires_at FROM approvals WHERE approval_id=?",
                                  (approval_id,)).fetchone()
             if row and row[0] in ("approved", "denied"):
@@ -149,7 +149,7 @@ class ApprovalBroker:
             if row and row[2] <= time.time():
                 break
             await asyncio.sleep(self.poll_interval)
-        with sqlite3.connect(self.path) as db:
+        with self._connect() as db:
             db.execute("UPDATE approvals SET state='expired' WHERE approval_id=? AND state='pending'",
                        (approval_id,))
         raise TimeoutError("approval decision was not received before expiry")
@@ -160,7 +160,7 @@ class ApprovalBroker:
         state = "approved" if allow else "denied"
         payload = dict(decision or {})
         payload["allow"] = allow
-        with sqlite3.connect(self.path) as db:
+        with self._connect() as db:
             cur = db.execute("""UPDATE approvals SET state=?,decided_at=?,decision_json=?
                 WHERE approval_id=? AND state='pending' AND expires_at>?""",
                 (state, time.time(), json.dumps(payload, ensure_ascii=False), approval_id, time.time()))
@@ -169,7 +169,7 @@ class ApprovalBroker:
     def pending(self, *, limit: int = 100) -> list[dict[str, Any]]:
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        with sqlite3.connect(self.path) as db:
+        with self._connect() as db:
             db.row_factory = sqlite3.Row
             rows = db.execute("""SELECT approval_id,provider,request_id,details_json,created_at,expires_at
                 FROM approvals WHERE state='pending' AND expires_at>? ORDER BY created_at LIMIT ?""",
