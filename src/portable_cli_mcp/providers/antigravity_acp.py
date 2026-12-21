@@ -233,15 +233,18 @@ class AntigravityACPAdapter:
         assert self.client is not None
         while self._started:
             message = await self.client.next_notification()
-            params = message.get("params") or {}
-            session_id = params.get("sessionId")
-            if not isinstance(session_id, str):
-                continue
-            queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
             try:
-                queue.put_nowait(message)
-            except asyncio.QueueFull:
-                raise ACPProtocolError("session notification queue overflow")
+                params = message.get("params") or {}
+                session_id = params.get("sessionId")
+                if not isinstance(session_id, str):
+                    continue
+                queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
+                try:
+                    queue.put_nowait(message)
+                except asyncio.QueueFull:
+                    raise ACPProtocolError("session notification queue overflow")
+            finally:
+                self.client._notifications.task_done()
 
     async def _require(self) -> ACPStdioClient:
         if not self._started or self.client is None:
@@ -308,15 +311,25 @@ class AntigravityACPAdapter:
             })
         task = asyncio.create_task(run_prompt())
         try:
-            while not task.done() or not queue.empty():
-                if task.done() and queue.empty():
-                    break
+            while not task.done():
                 try:
                     message = await asyncio.wait_for(queue.get(), 0.2)
                 except asyncio.TimeoutError:
                     continue
-                yield await emit(str(message.get("method")), message.get("params") or {})
+                try:
+                    yield await emit(str(message.get("method")), message.get("params") or {})
+                finally:
+                    queue.task_done()
             await task
+            # The ACP reader sees notifications before the prompt response, but
+            # the dispatcher runs independently. Join it before declaring completion.
+            await asyncio.wait_for(client._notifications.join(), 2.0)
+            while not queue.empty():
+                message = queue.get_nowait()
+                try:
+                    yield await emit(str(message.get("method")), message.get("params") or {})
+                finally:
+                    queue.task_done()
             yield await emit("session.completed", {"session_id": session_id})
         finally:
             if not task.done():
