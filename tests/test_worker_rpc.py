@@ -95,12 +95,12 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_entry_parent_liveness_channel_exits_only_on_eof(self):
         script = (
-            "import asyncio\\n"
-            "from portable_cli_mcp.worker_entry import _readline, _wait_parent_eof\\n"
-            "async def main():\\n"
-            "    await asyncio.to_thread(_readline)\\n"
-            "    await _wait_parent_eof()\\n"
-            "asyncio.run(main())\\n"
+            "import asyncio\n"
+            "from portable_cli_mcp.worker_entry import _readline, _wait_parent_eof\n"
+            "async def main():\n"
+            "    await asyncio.to_thread(_readline)\n"
+            "    await _wait_parent_eof()\n"
+            "asyncio.run(main())\n"
         )
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", script,
@@ -109,7 +109,7 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
             stderr=asyncio.subprocess.PIPE,
         )
         assert process.stdin is not None
-        process.stdin.write(b"startup-config\\n")
+        process.stdin.write(b"startup-config\n")
         await process.stdin.drain()
         await asyncio.sleep(0.05)
         self.assertIsNone(process.returncode)
