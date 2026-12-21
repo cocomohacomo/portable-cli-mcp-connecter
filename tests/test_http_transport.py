@@ -9,7 +9,14 @@ class FakeGateway:
     def list_tools(self, _token):
         return []
 
-    async def call_tool(self, _token, _provider, _capability, _arguments):
+    async def call_tool(self, _token, _provider, _capability, _arguments, **kwargs):
+        publisher = kwargs.get("event_publisher")
+        if publisher is not None:
+            await publisher({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": kwargs.get("progress_token"), "progress": 1},
+            })
         return {"ok": True}
 
 
@@ -118,6 +125,36 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
                 {"jsonrpc": "2.0", "method": "notifications/message"},
                 token="test-token", session_id="not-a-session",
             )
+
+
+    async def test_tools_call_progress_is_forwarded_to_session_sse(self):
+        session = await self.initialize()
+        stream_reader, stream_writer, status, headers = await self.request(
+            "GET", session=session, accept="text/event-stream", last_event_id=0
+        )
+        self.assertEqual(status, 200)
+        request_body = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"request_id": "http-stream", "arguments": {}},
+                "_meta": {"progressToken": "progress-http"},
+            },
+        }
+        response_reader, response_writer, post_status, post_headers = await self.request(
+            "POST", request_body, session=session
+        )
+        self.assertEqual(post_status, 200)
+        await response_reader.readexactly(int(post_headers["content-length"]))
+        response_writer.close()
+        await response_writer.wait_closed()
+        frame = await asyncio.wait_for(stream_reader.readuntil(b"\\n\\n"), 3)
+        self.assertIn(b"notifications/progress", frame)
+        self.assertIn(b"progress-http", frame)
+        stream_writer.close()
+        await stream_writer.wait_closed()
 
     async def test_rejects_replay_outside_bounded_window(self):
         session = await self.initialize()
