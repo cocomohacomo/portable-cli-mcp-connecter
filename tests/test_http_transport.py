@@ -138,6 +138,41 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+    async def test_2026_request_scoped_sse_emits_progress_then_final_response(self):
+        body = {
+            "jsonrpc": "2.0", "id": "modern-stream", "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"request_id": "modern-stream-run", "arguments": {}},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "progressToken": "modern-progress",
+                },
+            },
+        }
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+            "Mcp-Name: demo__session__send\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        self.assertIn(b"text/event-stream", head)
+        frames = []
+        for _ in range(2):
+            frames.append(await asyncio.wait_for(reader.readuntil(b"\n\n"), 3))
+        self.assertIn(b"notifications/progress", frames[0])
+        self.assertIn(b'"id":"modern-stream"', frames[1])
+        writer.close()
+        await writer.wait_closed()
+
     async def test_get_sse_replays_events_after_last_event_id(self):
         session = await self.initialize()
         event_id = await self.server.publish_event({

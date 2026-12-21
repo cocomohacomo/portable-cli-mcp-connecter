@@ -114,15 +114,19 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
             }},
         )
         stream_id = opened["stream_id"]
-        # Drain all three events and the terminal marker. A concurrent close
-        # after terminal delivery must be idempotent and must not over-release.
-        events = [event async for event in self.proxy.stream(
-            AdapterRequest("race-proxy", "echo", {})
-        )]
-        self.assertEqual(len(events), 3)
-        stream = self.server._streams.get(stream_id)
-        if stream is not None:
-            await self.server._stream_close({"stream_id": stream_id})
+        for _ in range(3):
+            item = await self.server._stream_next({"stream_id": stream_id})
+            self.assertIn("event", item)
+        terminal, close_result = await asyncio.gather(
+            self.server._stream_next({"stream_id": stream_id}),
+            self.server._stream_close({"stream_id": stream_id}),
+            return_exceptions=True,
+        )
+        self.assertTrue(
+            terminal == {"done": True} or isinstance(terminal, IPCError)
+        )
+        self.assertTrue(close_result is True or close_result is False)
+        self.assertNotIn(stream_id, self.server._streams)
         self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
 
     async def test_stream_expiry_during_wait_is_reported_without_slot_leak(self):

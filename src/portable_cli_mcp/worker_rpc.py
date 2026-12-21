@@ -193,8 +193,13 @@ class AdapterWorkerRPCServer:
         if self._streams.get(stream_id) is not stream:
             return False
         self._streams.pop(stream_id, None)
-        if cancel and not stream.task.done():
-            stream.task.cancel()
+        if cancel:
+            # Wake a concurrent pull waiting on an empty queue. It will observe
+            # the removed stream and fail promptly instead of waiting 15s.
+            if not stream.queue.full():
+                stream.queue.put_nowait({"error": "stream_closed"})
+            if not stream.task.done():
+                stream.task.cancel()
         await asyncio.gather(stream.task, return_exceptions=True)
         self._stream_slots.release()
         return True

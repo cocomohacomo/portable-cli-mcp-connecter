@@ -321,18 +321,24 @@ class MCPStreamableHTTPServer:
                 try:
                     while not task.done() or not notifications.empty():
                         try:
-                            event = await asyncio.wait_for(notifications.get(), 0.1)
+                            event = await asyncio.wait_for(notifications.get(), 1.0)
                         except TimeoutError:
+                            writer.write(b": keep-alive\\n\\n")
+                            await writer.drain()
                             continue
                         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
                         writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
                         await writer.drain()
-                    payload = await task
-                    response = {"jsonrpc": "2.0", "id": rpc_id, "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                        "structuredContent": payload,
-                        "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
-                    }}
+                    try:
+                        payload = await task
+                        response = {"jsonrpc": "2.0", "id": rpc_id, "result": {
+                            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                            "structuredContent": payload,
+                            "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
+                        }}
+                    except Exception:
+                        response = {"jsonrpc": "2.0", "id": rpc_id,
+                            "error": {"code": -32603, "message": "tool execution failed"}}
                     data = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
                     writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
                     await writer.drain()
