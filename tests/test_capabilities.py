@@ -1,5 +1,9 @@
 import unittest
 
+import tempfile
+from pathlib import Path
+
+from portable_cli_mcp.store import StateStore
 from portable_cli_mcp.capabilities import (
     Capability,
     CapabilityError,
@@ -65,6 +69,17 @@ class CapabilityRegistryTests(unittest.TestCase):
     def test_unknown_provider_is_explicit(self):
         with self.assertRaises(ProviderNotFound):
             CapabilityRegistry().get_provider("missing")
+
+    def test_persisted_manifests_restore_as_stale_and_non_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.sqlite3")
+            store.save_capability_manifest(provider().to_dict())
+            restored = CapabilityRegistry()
+            self.assertEqual(restored.restore_from_store(store, stale=True), 1)
+            item = restored.resolve("claude", "session.send", require_available=False)
+            self.assertEqual(item.status, CapabilityStatus.UNKNOWN)
+            with self.assertRaises(CapabilityUnavailable):
+                restored.resolve("claude", "session.send")
 
     def test_schema_is_detached_from_caller_mutation(self):
         schema = {"type": "object"}
