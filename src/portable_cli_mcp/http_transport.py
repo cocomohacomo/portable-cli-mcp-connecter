@@ -1,10 +1,7 @@
-"""Small JSON-mode MCP Streamable HTTP endpoint.
+"""MCP Streamable HTTP endpoint with JSON and resumable SSE delivery.
 
-This implementation supports the MCP request/response path (initialize,
-tools/list, tools/call, ping and session deletion). It deliberately does not
-claim SSE server-push support; streaming notifications are exposed by the
-durable event bridge and can be added as a separate negotiated transport mode.
-Bind to loopback unless a separately authenticated tunnel is configured.
+The server binds to loopback unless a separately authenticated tunnel is configured.
+SSE replay is bounded to the most recent 512 published JSON-RPC messages.
 """
 from __future__ import annotations
 
@@ -61,12 +58,12 @@ class MCPStreamableHTTPServer:
         self._sse_writers.clear()
 
     async def publish_event(self, message: dict[str, Any]) -> int:
-        \"\"\"Publish a JSON-RPC message to connected GET streams and replay buffer.\"\"\"
-        if not isinstance(message, dict) or message.get(\"jsonrpc\") != \"2.0\":
-            raise ValueError(\"SSE event must be a JSON-RPC 2.0 object\")
-        encoded = json.dumps(message, ensure_ascii=False, separators=(\",\", \":\"))
-        if len(encoded.encode(\"utf-8\")) > self.max_body_bytes:
-            raise ValueError(\"SSE event exceeds configured size limit\")
+        """Publish a JSON-RPC message to connected GET streams and replay buffer."""
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise ValueError("SSE event must be a JSON-RPC 2.0 object")
+        encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > self.max_body_bytes:
+            raise ValueError("SSE event exceeds configured size limit")
         async with self._event_condition:
             self._event_id += 1
             event_id = self._event_id
@@ -76,18 +73,18 @@ class MCPStreamableHTTPServer:
 
     async def _sse_stream(self, writer: asyncio.StreamWriter, last_event_id: int) -> None:
         self._sse_writers.add(writer)
-        writer.write((\"HTTP/1.1 200 OK\\r\\n\"
-                       \"Content-Type: text/event-stream\\r\\n\"
-                       \"Cache-Control: no-cache, no-store\\r\\n\"
-                       \"Connection: keep-alive\\r\\n\"
-                       \"MCP-Protocol-Version: 2025-03-26\\r\\n\\r\\n\").encode(\"ascii\"))
+        writer.write(("HTTP/1.1 200 OK\\r\\n"
+                       "Content-Type: text/event-stream\\r\\n"
+                       "Cache-Control: no-cache, no-store\\r\\n"
+                       "Connection: keep-alive\\r\\n"
+                       "MCP-Protocol-Version: 2025-03-26\\r\\n\\r\\n").encode("ascii"))
         await writer.drain()
         cursor = last_event_id
         try:
             while not writer.is_closing():
                 async with self._event_condition:
                     if self._events and cursor < self._events[0][0] - 1:
-                        writer.write(b\"event: reset\\ndata: {\\\"reason\\\":\\\"replay_window_expired\\\"}\\n\\n\")
+                        writer.write(b"event: reset\\ndata: {\\"reason\\":\\"replay_window_expired\\"}\\n\\n")
                         await writer.drain()
                         return
                     pending = [(event_id, message) for event_id, message in self._events if event_id > cursor]
@@ -99,12 +96,12 @@ class MCPStreamableHTTPServer:
                         else:
                             pending = [(event_id, message) for event_id, message in self._events if event_id > cursor]
                 if not pending:
-                    writer.write(b\": keep-alive\\n\\n\")
+                    writer.write(b": keep-alive\\n\\n")
                     await writer.drain()
                     continue
                 for event_id, message in pending:
-                    data = json.dumps(message, ensure_ascii=False, separators=(\",\", \":\"))
-                    writer.write(f\"id: {event_id}\\nevent: message\\ndata: {data}\\n\\n\".encode(\"utf-8\"))
+                    data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+                    writer.write(f"id: {event_id}\\nevent: message\\ndata: {data}\\n\\n".encode("utf-8"))
                     cursor = event_id
                 await writer.drain()
         except (ConnectionError, asyncio.CancelledError):
@@ -113,13 +110,13 @@ class MCPStreamableHTTPServer:
             self._sse_writers.discard(writer)
 
     async def _sse_response(self, writer, payload: Any, headers: dict[str, str] | None = None):
-        data = json.dumps(payload, ensure_ascii=False, separators=(\",\", \":\"))
-        extra = {\"Content-Type\": \"text/event-stream\", \"Cache-Control\": \"no-store\",
-                 \"Connection\": \"close\"}
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        extra = {"Content-Type": "text/event-stream", "Cache-Control": "no-store",
+                 "Connection": "close"}
         extra.update(headers or {})
-        writer.write((\"HTTP/1.1 200 OK\\r\\n\" +
-                      \"\".join(f\"{k}: {v}\\r\\n\" for k, v in extra.items()) +
-                      \\"\\r\\n\").encode(\"ascii\") + f\"event: message\\ndata: {data}\\n\\n\".encode(\"utf-8\"))
+        writer.write(("HTTP/1.1 200 OK\\r\\n" +
+                      "".join(f"{k}: {v}\\r\\n" for k, v in extra.items()) +
+                      \"\\r\\n").encode("ascii") + f"event: message\\ndata: {data}\\n\\n".encode("utf-8"))
         await writer.drain()
 
     async def _response(self, writer, status: int, payload: Any = None, headers: dict[str, str] | None = None):
