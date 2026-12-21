@@ -1,6 +1,7 @@
 import asyncio
 import secrets
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
@@ -15,6 +16,7 @@ class FakeAdapter:
     def __init__(self):
         self.closed = False
         self.cancelled = []
+        self.delay = 0.0
 
     async def detect_capabilities(self):
         return ProviderCapabilities(
@@ -30,10 +32,14 @@ class FakeAdapter:
         return None
 
     async def invoke(self, request):
+        if self.delay:
+            await asyncio.sleep(self.delay)
         return AdapterResult(request.request_id, "succeeded", {"echo": request.payload})
 
     async def stream(self, request):
         for sequence in range(3):
+            if self.delay:
+                await asyncio.sleep(self.delay)
             yield AdapterEvent(
                 event_id=f"event-{sequence}", sequence=sequence,
                 event_type="test.delta", payload={"value": sequence},
@@ -62,6 +68,22 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.server.close()
+
+    async def test_invoke_enforces_timeout_seconds_and_absolute_deadline(self):
+        self.adapter.delay = 0.2
+        with self.assertRaises(TimeoutError):
+            await self.server._invoke({"request": {
+                "request_id": "timeout", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": None, "idempotency_key": None,
+                "timeout_seconds": 0.05,
+            }})
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        with self.assertRaises(TimeoutError):
+            await self.server._invoke({"request": {
+                "request_id": "deadline", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": expired, "idempotency_key": None,
+                "timeout_seconds": None,
+            }})
 
     async def test_invoke_and_health_cross_worker_boundary(self):
         request = AdapterRequest("req-1", "echo", {"message": "hello"})

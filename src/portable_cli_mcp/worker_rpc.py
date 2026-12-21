@@ -10,6 +10,7 @@ import asyncio
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass
 from typing import Any, AsyncIterator
 
@@ -20,6 +21,24 @@ from .adapter import (
 from .capabilities import ProviderCapabilities
 from .ipc import AuthenticatedIPCClient, AuthenticatedIPCServer, IPCError
 from .worker_protocol import WorkerIdentity
+
+
+def _request_timeout_seconds(request: AdapterRequest) -> float | None:
+    """Return the tightest monotonic budget implied by timeout and UTC deadline."""
+    budgets: list[float] = []
+    if request.timeout_seconds is not None:
+        budgets.append(float(request.timeout_seconds))
+    if request.deadline is not None:
+        if not isinstance(request.deadline, str):
+            raise ValueError("request deadline must be an ISO-8601 string")
+        try:
+            deadline = datetime.fromisoformat(request.deadline.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("request deadline must be a valid ISO-8601 timestamp") from exc
+        if deadline.tzinfo is None:
+            raise ValueError("request deadline must include a timezone")
+        budgets.append((deadline.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+    return max(0.0, min(budgets)) if budgets else None
 
 
 def _request_dict(request: AdapterRequest) -> dict[str, Any]:
@@ -153,7 +172,13 @@ class AdapterWorkerRPCServer:
         return {"provider_id": self.adapter.provider_id, "manifest": self._manifest.to_dict()}
 
     async def _invoke(self, params: dict[str, Any]) -> dict[str, Any]:
-        result = await self.adapter.invoke(_request_from_dict(params["request"]))
+        request = _request_from_dict(params["request"])
+        timeout = _request_timeout_seconds(request)
+        if timeout is None:
+            result = await self.adapter.invoke(request)
+        else:
+            async with asyncio.timeout(timeout):
+                result = await self.adapter.invoke(request)
         return _result_dict(result)
 
     async def _cancel(self, params: dict[str, Any]) -> bool:
@@ -163,10 +188,18 @@ class AdapterWorkerRPCServer:
         return asdict(await self.adapter.health())
 
     async def _pump(self, request: AdapterRequest, queue: asyncio.Queue) -> None:
-        try:
+        async def consume() -> None:
             async for event in self.adapter.stream(request):
                 await queue.put({"event": _event_dict(event)})
             await queue.put({"done": True})
+
+        try:
+            timeout = _request_timeout_seconds(request)
+            if timeout is None:
+                await consume()
+            else:
+                async with asyncio.timeout(timeout):
+                    await consume()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
