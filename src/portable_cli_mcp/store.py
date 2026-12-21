@@ -14,6 +14,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -63,8 +64,16 @@ class StateStore:
         connection.execute("PRAGMA synchronous=FULL")
         return connection
 
+    @contextmanager
+    def _connection(self):
+        connection = self._connect()
+        try:
+            yield connection
+        finally:
+            connection.close()
+
     def _initialize(self) -> None:
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -110,7 +119,7 @@ class StateStore:
             raise ValueError("provider must contain 1..80 characters")
         digest = hashlib.sha256(self._json(payload).encode("utf-8")).hexdigest()
         now, run_id = utc_now(), str(uuid.uuid4())
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM runs WHERE request_id=?", (request_id,)).fetchone()
             if row:
@@ -137,7 +146,7 @@ class StateStore:
         if new_state not in ALLOWED_TRANSITIONS:
             raise ValueError(f"Unknown run state: {new_state}")
         now = utc_now()
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
@@ -172,11 +181,12 @@ class StateStore:
                      payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if not event_id or not event_type:
             raise ValueError("event_id and event_type are required")
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
             if existing:
-                if existing["run_id"] != run_id or existing["event_type"] != event_type:
+                if (existing["run_id"] != run_id or existing["event_type"] != event_type
+                        or existing["payload_json"] != self._json(payload)):
                     db.rollback()
                     raise StoreError("event_id was reused with conflicting event data")
                 db.commit()
@@ -196,7 +206,7 @@ class StateStore:
             return dict(zip(("event_id", "run_id", "sequence", "event_type", "created_at", "payload_json"), row)), True
 
     def get_run(self, run_id: str) -> dict[str, Any]:
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
                 raise StoreError(f"Run not found: {run_id}")
@@ -205,7 +215,7 @@ class StateStore:
     def get_events(self, run_id: str, after_sequence: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         if not 1 <= limit <= 5000:
             raise ValueError("limit must be between 1 and 5000")
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             rows = db.execute(
                 "SELECT * FROM events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?",
                 (run_id, after_sequence, limit),
@@ -214,19 +224,21 @@ class StateStore:
 
     def mark_interrupted_unknown(self) -> int:
         """Never replay an operation whose external process outcome cannot be proven."""
+        placeholders = ",".join("?" for _ in ACTIVE_STATES)
+        with self._lock, self._connection() as db:
+            rows = db.execute(
+                f"SELECT run_id FROM runs WHERE state IN ({placeholders})",
+                ACTIVE_STATES,
+            ).fetchall()
+        # Transition outside the read connection to avoid nested SQLite write locks.
         count = 0
-        for state in ACTIVE_STATES:
-            with self._lock, self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                rows = db.execute("SELECT run_id FROM runs WHERE state=?", (state,)).fetchall()
-                for row in rows:
-                    self.transition(row["run_id"], "unknown", error_code="runtime_restarted")
-                    count += 1
-                db.commit()
+        for row in rows:
+            self.transition(row["run_id"], "unknown", error_code="runtime_restarted")
+            count += 1
         return count
 
     def integrity_check(self) -> list[str]:
-        with self._lock, self._connect() as db:
+        with self._lock, self._connection() as db:
             return [row[0] for row in db.execute("PRAGMA integrity_check").fetchall()]
 
     def backup(self, destination: str | Path) -> Path:
