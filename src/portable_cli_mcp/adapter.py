@@ -39,8 +39,11 @@ class AdapterRequest:
             raise ValueError("operation must not be empty")
         if not isinstance(self.payload, Mapping):
             raise TypeError("payload must be a mapping")
-        if self.timeout_seconds is not None and not 0.05 <= self.timeout_seconds <= 3600:
-            raise ValueError("timeout_seconds must be between 0.05 and 3600")
+        if self.timeout_seconds is not None:
+            if isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float)):
+                raise TypeError("timeout_seconds must be a number")
+            if not 0.05 <= self.timeout_seconds <= 3600:
+                raise ValueError("timeout_seconds must be between 0.05 and 3600")
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +227,8 @@ class AdapterHost:
         return await adapter.cancel(request_id)
 
     async def health(self) -> dict[str, AdapterHealth]:
+        if self._closed:
+            return {}
         result: dict[str, AdapterHealth] = {}
         for provider_id, adapter in self._adapters.items():
             result[provider_id] = await adapter.health()
