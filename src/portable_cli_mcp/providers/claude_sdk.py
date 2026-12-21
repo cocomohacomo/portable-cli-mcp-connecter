@@ -1,0 +1,172 @@
+"""Official Claude Agent SDK adapter.
+
+The SDK is imported lazily so the portable runtime remains usable without Claude
+installed. Only the SDK's public bidirectional client API is used.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.metadata
+import importlib.util
+from typing import Any, Mapping
+
+from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
+from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
+
+
+def _plain(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if hasattr(value, "model_dump"):
+        return _plain(value.model_dump(mode="json"))
+    if hasattr(value, "__dict__"):
+        return {k: _plain(v) for k, v in vars(value).items() if not k.startswith("_")}
+    return str(value)
+
+
+class ClaudeAgentSDKAdapter:
+    provider_id = "claude"
+    adapter_version = "0.1.0"
+
+    def __init__(self, *, cwd: str | None = None, permission_mode: str | None = None,
+                 model: str | None = None, max_turns: int | None = None) -> None:
+        self.cwd = cwd
+        self.permission_mode = permission_mode
+        self.model = model
+        self.max_turns = max_turns
+        self._sdk: Any = None
+        self._client: Any = None
+        self._lock = asyncio.Lock()
+        self._started = False
+        self._version = "not-installed"
+        self._session_id: str | None = None
+        self._active_request: str | None = None
+
+    async def detect_capabilities(self) -> ProviderCapabilities:
+        try:
+            available = importlib.util.find_spec("claude_agent_sdk") is not None
+        except (ImportError, ValueError):
+            available = False
+        if available:
+            try:
+                self._version = importlib.metadata.version("claude-agent-sdk")
+            except importlib.metadata.PackageNotFoundError:
+                self._version = "installed-version-unknown"
+        caps = tuple(Capability(
+            capability_id=cid, title=title, status=CapabilityStatus.UNKNOWN,
+            interface="claude-agent-sdk",
+            limitations=("SDK import/connectivity does not prove operation-level parity; behavioral verification required",),
+            evidence=("official-claude-agent-sdk-public-api",),
+        ) for cid, title in (
+            ("session.send", "Send prompt"), ("session.stream", "Stream messages"),
+            ("session.cancel", "Interrupt active turn"), ("session.resume", "Resume session"),
+            ("session.list", "List sessions"), ("session.fork", "Fork session"),
+            ("permission.request", "Permission decisions"), ("hooks", "Lifecycle hooks"),
+            ("tools.invoke", "Native tool execution"), ("mcp.connect", "MCP server connections"),
+            ("files.diff", "File changes and diffs"), ("terminal.io", "Terminal I/O"),
+        ))
+        return ProviderCapabilities(
+            self.provider_id, self._version, self.adapter_version, "claude-agent-sdk", caps,
+            diagnostics=(("sdk=present" if available else "sdk=missing"),
+                         "capability_status=unknown_until_behavioral_verification"),
+        )
+
+    async def start(self) -> None:
+        try:
+            import claude_agent_sdk
+            from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+        except ImportError as exc:
+            raise AdapterError("claude-agent-sdk is not installed") from exc
+        self._sdk = claude_agent_sdk
+        self._options_type = ClaudeAgentOptions
+        self._client_type = ClaudeSDKClient
+        self._started = True
+
+    def _new_client(self):
+        options: dict[str, Any] = {}
+        if self.cwd is not None:
+            options["cwd"] = self.cwd
+        if self.permission_mode is not None:
+            options["permission_mode"] = self.permission_mode
+        if self.model is not None:
+            options["model"] = self.model
+        if self.max_turns is not None:
+            options["max_turns"] = self.max_turns
+        return self._client_type(options=self._options_type(**options))
+
+    async def _connect(self):
+        if not self._started:
+            raise AdapterError("Claude Agent SDK adapter is not started")
+        if self._client is None:
+            self._client = self._new_client()
+            await self._client.connect()
+        return self._client
+
+    async def invoke(self, request: AdapterRequest) -> AdapterResult:
+        if request.operation != "session.send":
+            raise AdapterError(f"Unsupported Claude SDK operation: {request.operation}")
+        prompt = request.payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        async with self._lock:
+            client = await self._connect()
+            self._active_request = request.request_id
+            try:
+                await client.query(prompt)
+                messages = []
+                async for message in client.receive_response():
+                    plain = _plain(message)
+                    messages.append(plain)
+                    sid = getattr(message, "session_id", None)
+                    if sid:
+                        self._session_id = str(sid)
+                return AdapterResult(request.request_id, "completed",
+                                     {"messages": messages}, self._session_id)
+            finally:
+                self._active_request = None
+
+    async def stream(self, request: AdapterRequest):
+        if request.operation != "session.stream":
+            raise AdapterError(f"Unsupported Claude SDK stream operation: {request.operation}")
+        prompt = request.payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        async with self._lock:
+            client = await self._connect()
+            self._active_request = request.request_id
+            sequence = 0
+            try:
+                await client.query(prompt)
+                async for message in client.receive_response():
+                    sequence += 1
+                    sid = getattr(message, "session_id", None)
+                    if sid:
+                        self._session_id = str(sid)
+                    yield AdapterEvent(
+                        event_id=f"claude-{request.request_id}-{sequence}",
+                        sequence=sequence,
+                        event_type=type(message).__name__,
+                        payload={"message": _plain(message)},
+                    )
+            finally:
+                self._active_request = None
+
+    async def cancel(self, request_id: str) -> bool:
+        if self._client is None or self._active_request != request_id:
+            return False
+        await self._client.interrupt()
+        return True
+
+    async def health(self) -> AdapterHealth:
+        return AdapterHealth("ready" if self._started else "stopped", self._started, self._version)
+
+    async def close(self) -> None:
+        self._started = False
+        client, self._client = self._client, None
+        if client is not None:
+            await client.disconnect()
+        self._active_request = None
