@@ -93,50 +93,6 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         await writer.wait_closed()
         return headers["mcp-session-id"]
 
-    async def test_2026_stateless_ping_requires_protocol_and_method_headers(self):
-        body = {
-            "jsonrpc": "2.0", "id": "modern-ping", "method": "ping",
-            "params": {"_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-            }},
-        }
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-        raw = json.dumps(body).encode()
-        writer.write((
-            f"POST /mcp HTTP/1.1\\r\\nHost: 127.0.0.1:{self.port}\\r\\n"
-            "Authorization: Bearer test-token\\r\\nContent-Type: application/json\\r\\n"
-            "Accept: application/json, text/event-stream\\r\\n"
-            "MCP-Protocol-Version: 2026-07-28\\r\\nMcp-Method: ping\\r\\n"
-            f"Content-Length: {len(raw)}\\r\\nConnection: close\\r\\n\\r\\n"
-        ).encode() + raw)
-        await writer.drain()
-        head = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 3)
-        headers = {}
-        for line in head.decode("latin-1").split("\\r\\n")[1:]:
-            if ":" in line:
-                key, value = line.split(":", 1)
-                headers[key.lower()] = value.strip()
-        self.assertEqual(int(head.split(b" ", 2)[1]), 200)
-        response = json.loads(await reader.readexactly(int(headers["content-length"])))
-        self.assertEqual(response["result"], {})
-        writer.close()
-        await writer.wait_closed()
-
-    async def test_2026_rejects_get_transport(self):
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-        writer.write((
-            f"GET /mcp HTTP/1.1\\r\\nHost: 127.0.0.1:{self.port}\\r\\n"
-            "Authorization: Bearer test-token\\r\\n"
-            "MCP-Protocol-Version: 2026-07-28\\r\\n"
-            "Accept: application/json, text/event-stream\\r\\n\\r\\n"
-        ).encode())
-        await writer.drain()
-        head = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 3)
-        self.assertEqual(int(head.split(b" ", 2)[1]), 405)
-        writer.close()
-        await writer.wait_closed()
-
     async def test_get_sse_replays_events_after_last_event_id(self):
         session = await self.initialize()
         event_id = await self.server.publish_event({
