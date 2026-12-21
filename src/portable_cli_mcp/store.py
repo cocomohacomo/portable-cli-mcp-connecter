@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -44,6 +45,29 @@ class IdempotencyConflict(StoreError):
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_SENSITIVE_KEY_PARTS = ("token", "secret", "password", "api_key", "apikey",
+                        "authorization", "cookie", "credential", "private_key")
+_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+_API_KEY_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+
+
+def redact_sensitive(value: Any) -> Any:
+    """Best-effort structured redaction before events become durable."""
+    if isinstance(value, dict):
+        clean = {}
+        for key, item in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            clean[key] = "[REDACTED]" if any(part in normalized for part in _SENSITIVE_KEY_PARTS) else redact_sensitive(item)
+        return clean
+    if isinstance(value, list):
+        return [redact_sensitive(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_sensitive(item) for item in value]
+    if isinstance(value, str):
+        return _API_KEY_PATTERN.sub("[REDACTED]", _BEARER_PATTERN.sub("Bearer [REDACTED]", value))
+    return value
 
 
 class StateStore:
@@ -197,7 +221,8 @@ class StateStore:
             sequence = db.execute(
                 "SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE run_id=?", (run_id,)
             ).fetchone()[0]
-            row = (event_id, run_id, sequence, event_type, utc_now(), self._json(payload))
+            safe_payload = redact_sensitive(payload)
+            row = (event_id, run_id, sequence, event_type, utc_now(), self._json(safe_payload))
             db.execute(
                 "INSERT INTO events(event_id,run_id,sequence,event_type,created_at,payload_json) "
                 "VALUES(?,?,?,?,?,?)", row
