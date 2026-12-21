@@ -248,11 +248,13 @@ class StateStore:
                                          dir=destination.parent)
         os.close(fd)
         try:
-            with self._lock, self._connect() as source:
+            with self._lock, self._connection() as source:
                 target = sqlite3.connect(temp_name)
                 try:
                     source.backup(target)
-                    target.execute("PRAGMA integrity_check")
+                    check = target.execute("PRAGMA integrity_check").fetchone()[0]
+                    if check != "ok":
+                        raise StoreError(f"Backup integrity check failed: {check}")
                 finally:
                     target.close()
             with open(temp_name, "rb") as stream:
