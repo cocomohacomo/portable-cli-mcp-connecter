@@ -57,6 +57,8 @@ class MCPStreamableHTTPServer:
         self._sse_writers: set[asyncio.StreamWriter] = set()
         self._active_calls: dict[tuple[str, str], dict[str, Any]] = {}
         self._modern_tasks: set[asyncio.Task] = set()
+        self._subscription_tasks: set[asyncio.Task] = set()
+        self._shutdown_event = asyncio.Event()
 
     async def start(self) -> None:
         if self._server is not None:
@@ -68,10 +70,23 @@ class MCPStreamableHTTPServer:
         return () if self._server is None else tuple(self._server.sockets or ())
 
     async def close(self) -> None:
+        self._shutdown_event.set()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        subscription_tasks = tuple(self._subscription_tasks)
+        if subscription_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*subscription_tasks, return_exceptions=True),
+                    timeout=1.0,
+                )
+            except TimeoutError:
+                for task in subscription_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*subscription_tasks, return_exceptions=True)
         async with self._event_condition:
             self._event_condition.notify_all()
         active = tuple(self._active_calls.values())
@@ -309,10 +324,94 @@ class MCPStreamableHTTPServer:
                 "error": {"code": -32600, "message": "invalid JSON-RPC id"}})
             return
 
-        if method_name == "ping":
-            result: dict[str, Any] = {}
+        client_capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
+        if not isinstance(client_capabilities, dict):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32602, "message": "clientCapabilities is required and must be an object"}})
+            return
+        server_meta = {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": "portable-cli-mcp-connecter", "version": "0.1.0"
+            }
+        }
+        if method_name == "server/discover":
+            result: dict[str, Any] = {
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                "capabilities": {"tools": {}},
+                "_meta": server_meta,
+                "ttlMs": 0,
+                "cacheScope": "private",
+            }
         elif method_name == "tools/list":
-            result = {"tools": self.gateway.list_tools(token)}
+            result = {
+                "resultType": "complete",
+                "tools": self.gateway.list_tools(token),
+                "_meta": server_meta,
+                "ttlMs": 0,
+                "cacheScope": "private",
+            }
+        elif method_name == "subscriptions/listen":
+            requested = params.get("notifications")
+            if not isinstance(requested, dict):
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "subscriptions/listen requires notifications object"}})
+                return
+            # This gateway does not currently emit list-change or resource-change
+            # notifications, so acknowledge an empty supported subset.
+            accepted: dict[str, Any] = {}
+            current = asyncio.current_task()
+            if current is not None:
+                self._subscription_tasks.add(current)
+            self._sse_writers.add(writer)
+            try:
+                writer.write((
+                    "HTTP/1.1 200 OK\\r\\n"
+                    "Content-Type: text/event-stream\\r\\n"
+                    "Cache-Control: no-cache, no-store\\r\\n"
+                    "X-Accel-Buffering: no\\r\\n"
+                    "Connection: keep-alive\\r\\n"
+                    "MCP-Protocol-Version: 2026-07-28\\r\\n\\r\\n"
+                ).encode("ascii"))
+                await writer.drain()
+                acknowledgement = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {
+                        "_meta": {"io.modelcontextprotocol/subscriptionId": rpc_id},
+                        "notifications": accepted,
+                    },
+                }
+                data = json.dumps(acknowledgement, ensure_ascii=False, separators=(",", ":"))
+                writer.write(f"event: message\\ndata: {data}\\n\\n".encode("utf-8"))
+                await writer.drain()
+                while not writer.is_closing() and not self._shutdown_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._shutdown_event.wait(), 1.0)
+                    except TimeoutError:
+                        writer.write(b": keep-alive\\n\\n")
+                        await writer.drain()
+                if self._shutdown_event.is_set() and not writer.is_closing():
+                    response = {
+                        "jsonrpc": "2.0", "id": rpc_id,
+                        "result": {
+                            "resultType": "complete",
+                            "_meta": {
+                                **server_meta,
+                                "io.modelcontextprotocol/subscriptionId": rpc_id,
+                            },
+                        },
+                    }
+                    data = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+                    writer.write(f"event: message\\ndata: {data}\\n\\n".encode("utf-8"))
+                    await writer.drain()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            finally:
+                self._sse_writers.discard(writer)
+                if current is not None:
+                    self._subscription_tasks.discard(current)
+            return
         elif method_name == "tools/call":
             tool_name = params["name"]
             if "__" not in tool_name:
@@ -385,6 +484,7 @@ class MCPStreamableHTTPServer:
                             "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                             "structuredContent": payload,
                             "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
+                            "_meta": server_meta,
                         }}
                     except Exception:
                         response = {"jsonrpc": "2.0", "id": rpc_id,
