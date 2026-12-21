@@ -33,11 +33,13 @@ class ClaudeAgentSDKAdapter:
     adapter_version = "0.1.0"
 
     def __init__(self, *, cwd: str | None = None, permission_mode: str | None = None,
-                 model: str | None = None, max_turns: int | None = None) -> None:
+                 model: str | None = None, max_turns: int | None = None,
+                 hooks: Mapping[str, Any] | None = None) -> None:
         self.cwd = cwd
         self.permission_mode = permission_mode
         self.model = model
         self.max_turns = max_turns
+        self._hooks = dict(hooks or {})
         self._sdk: Any = None
         self._client: Any = None
         self._lock = asyncio.Lock()
@@ -96,6 +98,8 @@ class ClaudeAgentSDKAdapter:
             options["model"] = self.model
         if self.max_turns is not None:
             options["max_turns"] = self.max_turns
+        if self._hooks:
+            options["hooks"] = self._hooks
         return self._client_type(options=self._options_type(**options))
 
     async def _connect(self):
@@ -107,8 +111,34 @@ class ClaudeAgentSDKAdapter:
         return self._client
 
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
+        if request.operation == "session.resume":
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            old, self._client = self._client, None
+            if old is not None:
+                await old.disconnect()
+            options: dict[str, Any] = {"resume": session_id}
+            if self.cwd is not None:
+                options["cwd"] = self.cwd
+            if self.model is not None:
+                options["model"] = self.model
+            if self.permission_mode is not None:
+                options["permission_mode"] = self.permission_mode
+            if self.max_turns is not None:
+                options["max_turns"] = self.max_turns
+            if self._hooks:
+                options["hooks"] = self._hooks
+            self._client = self._client_type(options=self._options_type(**options))
+            await self._client.connect()
+            self._session_id = session_id
+            return AdapterResult(request.request_id, "completed", {"resumed": True}, session_id)
         if request.operation != "session.send":
             raise AdapterError(f"Unsupported Claude SDK operation: {request.operation}")
+        requested_session = request.session_id or request.payload.get("session_id")
+        if requested_session and requested_session != self._session_id:
+            await self.invoke(AdapterRequest(request.request_id, "session.resume",
+                                              {"session_id": requested_session}, requested_session))
         prompt = request.payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
