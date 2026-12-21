@@ -36,11 +36,25 @@ class NativeAdapterTests(unittest.TestCase):
                 calls.append(("fork", session_id, kwargs))
                 return SimpleNamespace(session_id="forked-1")
 
+            def get_session_info(session_id, **kwargs):
+                calls.append(("info", session_id, kwargs))
+                return SimpleNamespace(session_id=session_id, summary="metadata")
+
+            def get_session_messages(session_id, **kwargs):
+                calls.append(("messages", session_id, kwargs))
+                return [SimpleNamespace(type="user", message={"content": "hello"})]
+
+            def delete_session(session_id, **kwargs):
+                calls.append(("delete", session_id, kwargs))
+
             adapter = ClaudeAgentSDKAdapter(cwd="/workspace")
             adapter._started = True
             adapter._sdk = SimpleNamespace(
                 list_sessions=list_sessions,
                 fork_session=fork_session,
+                get_session_info=get_session_info,
+                get_session_messages=get_session_messages,
+                delete_session=delete_session,
             )
             listed = await adapter.invoke(AdapterRequest(
                 "list-1", "session.list", {"limit": 10, "offset": 2}
@@ -58,6 +72,19 @@ class NativeAdapterTests(unittest.TestCase):
             self.assertEqual(forked.provider_session_id, "forked-1")
             self.assertEqual(calls[1][1], "session-1")
             self.assertEqual(calls[1][2]["up_to_message_id"], "msg-9")
+
+            info = await adapter.invoke(AdapterRequest(
+                "info-1", "session.info", {"session_id": "session-1"}
+            ))
+            self.assertEqual(info.payload["session"]["summary"], "metadata")
+            messages = await adapter.invoke(AdapterRequest(
+                "messages-1", "session.messages", {"session_id": "session-1", "limit": 5}
+            ))
+            self.assertEqual(messages.payload["messages"][0]["type"], "user")
+            deleted = await adapter.invoke(AdapterRequest(
+                "delete-1", "session.delete", {"session_id": "session-1"}
+            ))
+            self.assertTrue(deleted.payload["deleted"])
 
             with self.assertRaises(ValueError):
                 await adapter.invoke(AdapterRequest(
