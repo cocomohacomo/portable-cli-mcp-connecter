@@ -14,8 +14,9 @@ NativeAdapter contract. It does not claim full feature parity or expose an MCP t
   and cooperative interruption.
 - SDK import/connectivity does not automatically mark every feature available.
   Capability entries remain `unknown` until operation-specific behavioral tests pass.
-- Session listing/resume/fork, hook registration, native permission forwarding,
-  custom tool lifecycle, and dynamic model/permission controls are not yet wired.
+- Session resume and hook configuration pass-through are implemented as initial paths.
+  Session listing/fork, SDK-native permission callback results, custom tool lifecycle,
+  and dynamic model/permission controls are not yet wired.
 
 ## Antigravity
 
@@ -26,8 +27,11 @@ NativeAdapter contract. It does not claim full feature parity or expose an MCP t
   and prompt event streaming.
 - Agent-originated permission requests are cancelled rather than auto-approved until the
   Approval Bridge exists. This is intentionally fail-closed.
-- ACP cancellation, concurrent prompt routing, file-system RPC, terminal RPC, elicitation,
-  and complete session/update event translation remain incomplete.
+- ACP notifications are demultiplexed by session and queued with bounded backpressure.
+  Prompt completion waits for the dispatcher to drain prior notifications.
+- ACP cancellation sends the protocol notification but remains an unconfirmed outcome in
+  the durable bridge until an explicit provider completion signal is observed.
+- File-system RPC, terminal RPC, elicitation, and complete session/update event translation remain incomplete.
 
 ## Verification policy
 
@@ -43,3 +47,13 @@ unknown/partial operations.
 - Permission requests are never implicitly approved.
 - ACP stderr is not returned to MCP clients or persisted as raw event content.
 - Provider commands are launched with argv arrays and never through a shell.
+
+
+## Security and orchestration integration
+
+- Antigravity permission requests can be passed to the durable ApprovalBroker. Until an
+  operator explicitly decides, the adapter does not grant the permission. Only supported
+  one-shot ACP option kinds are mapped; unknown option shapes are cancelled.
+- Provider adapters are still not auto-registered by Runtime configuration. The IPC
+  primitive and HTTP gateway are present, but process-isolated provider routing remains
+  a subsequent integration stage.
