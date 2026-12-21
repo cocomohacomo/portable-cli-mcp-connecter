@@ -33,10 +33,12 @@ class AdapterRequest:
     timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if not self.request_id.strip():
-            raise ValueError("request_id must not be empty")
-        if not self.operation.strip():
-            raise ValueError("operation must not be empty")
+        if not isinstance(self.request_id, str) or not self.request_id.strip():
+            raise ValueError("request_id must be a non-empty string")
+        if not isinstance(self.operation, str) or not self.operation.strip():
+            raise ValueError("operation must be a non-empty string")
+        if self.session_id is not None and not isinstance(self.session_id, str):
+            raise TypeError("session_id must be a string or None")
         if not isinstance(self.payload, Mapping):
             raise TypeError("payload must be a mapping")
         if self.timeout_seconds is not None:
