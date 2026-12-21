@@ -24,6 +24,8 @@ class RuntimeConfig:
     backup_dir: str = "backups"
     # Adapter commands are argv arrays. Shell strings are deliberately unsupported.
     adapters: dict[str, list[str]] = field(default_factory=dict)
+    # Native providers run only through the fixed, isolated worker entrypoint.
+    workers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "RuntimeConfig":
@@ -55,6 +57,16 @@ class RuntimeConfig:
                 raise ConfigError(f"{name} must not escape the portable root")
         if not isinstance(self.adapters, dict):
             raise ConfigError("adapters must be an object")
+        if not isinstance(self.workers, dict):
+            raise ConfigError("workers must be an object")
+        for provider, spec in self.workers.items():
+            if provider not in {"claude", "antigravity"}:
+                raise ConfigError(f"unsupported worker provider: {provider}")
+            if not isinstance(spec, dict) or set(spec) - {"options"}:
+                raise ConfigError(f"worker {provider!r} must contain only an options object")
+            options = spec.get("options", {})
+            if not isinstance(options, dict):
+                raise ConfigError(f"worker {provider!r} options must be an object")
         for name, argv in self.adapters.items():
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("adapter names must be non-empty strings")
