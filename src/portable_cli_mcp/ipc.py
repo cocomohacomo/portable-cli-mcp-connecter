@@ -71,6 +71,7 @@ class AuthenticatedIPCServer:
         self.host, self.port = host, port
         self.max_message_bytes = max_message_bytes
         self._slots = asyncio.Semaphore(max_connections)
+        self._writers: set[asyncio.StreamWriter] = set()
         self.server: asyncio.AbstractServer | None = None
 
     async def start(self) -> int:
@@ -84,6 +85,7 @@ class AuthenticatedIPCServer:
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         async with self._slots:
+            self._writers.add(writer)
             try:
                 while True:
                     try:
@@ -93,6 +95,7 @@ class AuthenticatedIPCServer:
                     if not line:
                         break
                     request_id: Any = None
+                    handler_failed = False
                     try:
                         request = _decode_frame(line, self.max_message_bytes)
                         request_id = request.get("id")
@@ -112,6 +115,7 @@ class AuthenticatedIPCServer:
                         handler = self.handlers.get(method)
                         if handler is None:
                             raise IPCError("method not found")
+                        handler_failed = True
                         result = await handler(params)
                         response = {"jsonrpc": "2.0", "id": request_id, "result": result}
                     except asyncio.CancelledError:
@@ -132,12 +136,19 @@ class AuthenticatedIPCServer:
                     await writer.wait_closed()
                 except (ConnectionError, OSError):
                     pass
+                self._writers.discard(writer)
 
     async def close(self) -> None:
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
             self.server = None
+        writers = tuple(self._writers)
+        for writer in writers:
+            writer.close()
+        if writers:
+            await asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True)
+        self._writers.clear()
 
 
 class AuthenticatedIPCClient:
