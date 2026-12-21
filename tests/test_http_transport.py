@@ -223,6 +223,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         response = json.loads(await reader.readexactly(int(headers["content-length"])))
         self.assertTrue(self.server.gateway.cancelled)
         self.assertEqual(response["result"]["structuredContent"]["run"]["state"], "cancelled")
+        self.assertTrue(response["result"]["isError"])
         writer.close()
         await writer.wait_closed()
 
