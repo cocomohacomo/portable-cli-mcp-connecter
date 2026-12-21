@@ -275,9 +275,6 @@ class MCPGatewayService:
         run = self.bridge.store.get_run_by_request_id(request_id)
         if run["provider"] != provider_id:
             raise ValueError("request provider does not match persisted run")
-        operation = (run.get("request") or {}).get("operation")
-        if operation != capability_id:
-            raise ValueError("request capability does not match persisted run")
         return await self.bridge.cancel(provider_id, request_id)
 
     def read_capabilities(self, access_token: str) -> dict[str, Any]:
