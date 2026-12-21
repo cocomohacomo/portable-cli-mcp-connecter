@@ -1,5 +1,4 @@
-"""Guardian process: reap an adapter if its supervising runtime disappears."""
-
+"""Guardian process: reap a worker and its provider process tree on parent loss."""
 from __future__ import annotations
 
 import asyncio
@@ -23,6 +22,13 @@ def _read_commands(events: queue.Queue[str | None]) -> None:
 async def _stop_child(process: asyncio.subprocess.Process, grace: float) -> None:
     if process.returncode is not None:
         return
+    if process.stdin is not None:
+        process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=grace)
+        return
+    except TimeoutError:
+        pass
     try:
         if os.name == "nt":
             process.terminate()
@@ -39,29 +45,23 @@ async def _stop_child(process: asyncio.subprocess.Process, grace: float) -> None
             else:
                 os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
+            process.kill()
         await process.wait()
 
 
 async def _main() -> int:
     events: queue.Queue[str | None] = queue.Queue()
-    reader = threading.Thread(target=_read_commands, args=(events,), daemon=True)
-    reader.start()
-
+    threading.Thread(target=_read_commands, args=(events,), daemon=True).start()
     first = None
-    received = False
-    while not received:
+    while first is None:
         try:
             first = events.get_nowait()
-            received = True
+            break
         except queue.Empty:
             await asyncio.sleep(0.02)
     if first is None:
         return 70
-
+    child = None
     try:
         spec: dict[str, Any] = json.loads(first)
         argv = spec["argv"]
@@ -72,23 +72,33 @@ async def _main() -> int:
             kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             kwargs["start_new_session"] = True
-        env = os.environ.copy()
-        env.update(spec.get("env", {}))
+        worker_mode = "startup_payload" in spec
         child = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=spec.get("cwd"),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            **kwargs,
+            *argv, cwd=spec.get("cwd"), env=os.environ.copy(),
+            stdin=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **kwargs,
         )
+        worker_ready = None
+        if worker_mode:
+            assert child.stdin is not None and child.stdout is not None
+            child.stdin.write((json.dumps(spec["startup_payload"], separators=(",", ":")) + "\n").encode())
+            await child.stdin.drain()
+            line = await asyncio.wait_for(child.stdout.readline(), timeout=float(spec.get("startup_timeout", 30)))
+            if not line or len(line) > 65536:
+                raise RuntimeError("worker readiness frame missing or oversized")
+            worker_ready = json.loads(line.decode("utf-8"))
+            if not isinstance(worker_ready, dict) or worker_ready.get("ready") is not True:
+                raise RuntimeError("worker failed readiness handshake")
+        grace = float(spec.get("shutdown_grace_seconds", 8.0))
+        print(json.dumps({"ready": True, "pid": child.pid, "worker": worker_ready},
+                         separators=(",", ":")), flush=True)
     except Exception as exc:
+        if child is not None:
+            await _stop_child(child, 1.0)
         print(json.dumps({"error": type(exc).__name__}), flush=True)
         return 71
 
-    grace = float(spec.get("shutdown_grace_seconds", 8.0))
-    print(json.dumps({"ready": True, "pid": child.pid}), flush=True)
     while child.returncode is None:
         try:
             command = events.get_nowait()
@@ -98,7 +108,6 @@ async def _main() -> int:
         if command is None or command.strip().upper() == "STOP":
             await _stop_child(child, grace)
             return 0
-        # Unknown control messages are ignored, never interpreted as commands.
     return int(child.returncode or 0)
 
 
