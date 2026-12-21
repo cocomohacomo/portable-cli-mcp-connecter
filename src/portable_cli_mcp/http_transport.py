@@ -192,6 +192,50 @@ def _validate_mcp_parameter_headers(
                 raise ValueError(f"{header_key} does not match body parameter")
 
 
+async def _read_http_body(
+    reader: asyncio.StreamReader, headers: dict[str, str], max_bytes: int
+) -> bytes:
+    transfer_encoding = headers.get("transfer-encoding", "").strip().lower()
+    if transfer_encoding:
+        if transfer_encoding != "chunked" or "content-length" in headers:
+            raise ValueError("unsupported or ambiguous Transfer-Encoding")
+        body = bytearray()
+        while True:
+            line = await asyncio.wait_for(reader.readline(), 10)
+            if not line.endswith(b"\r\n"):
+                raise ValueError("invalid chunk-size line")
+            size_text = line[:-2].split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError as exc:
+                raise ValueError("invalid chunk size") from exc
+            if size < 0:
+                raise ValueError("invalid negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = await asyncio.wait_for(reader.readline(), 10)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        return bytes(body)
+                    if b":" not in trailer:
+                        raise ValueError("invalid chunk trailer")
+            if len(body) + size > max_bytes:
+                raise OverflowError("request too large")
+            chunk = await asyncio.wait_for(reader.readexactly(size), 10)
+            ending = await asyncio.wait_for(reader.readexactly(2), 10)
+            if ending != b"\r\n":
+                raise ValueError("invalid chunk terminator")
+            body.extend(chunk)
+    try:
+        length = int(headers.get("content-length", "-1"))
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0:
+        raise ValueError("Content-Length or chunked Transfer-Encoding required")
+    if length > max_bytes:
+        raise OverflowError("request too large")
+    return await asyncio.wait_for(reader.readexactly(length), 10)
+
+
 class MCPStreamableHTTPServer:
     def __init__(
         self,
@@ -931,16 +975,13 @@ class MCPStreamableHTTPServer:
                 return
 
             try:
-                length = int(headers.get("content-length", "-1"))
-            except ValueError:
-                length = -1
-            if length < 0:
-                await self._response(writer, 400, {"error": "Content-Length required"})
-                return
-            if length > self.max_body_bytes:
+                body = await _read_http_body(reader, headers, self.max_body_bytes)
+            except OverflowError:
                 await self._response(writer, 413, {"error": "request too large"})
                 return
-            body = await asyncio.wait_for(reader.readexactly(length), 10)
+            except (ValueError, asyncio.IncompleteReadError, TimeoutError):
+                await self._response(writer, 400, {"error": "invalid or incomplete HTTP request body"})
+                return
             modern_transport = headers.get("mcp-protocol-version") == "2026-07-28"
             try:
                 message = json.loads(body)
