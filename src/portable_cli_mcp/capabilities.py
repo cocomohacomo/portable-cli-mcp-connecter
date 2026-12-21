@@ -211,14 +211,7 @@ class CapabilityRegistry:
     def restore_from_store(self, store: Any, *, stale: bool = True) -> int:
         """Restore persisted manifests for inspection; stale entries are non-executable."""
         restored = 0
-        with store._connection() as db:
-            rows = db.execute(
-                """SELECT snapshot_json FROM capability_manifests AS current
-                   WHERE created_at=(SELECT MAX(created_at) FROM capability_manifests
-                                     WHERE provider_id=current.provider_id)"""
-            ).fetchall()
-        for row in rows:
-            snapshot = json.loads(row["snapshot_json"])
+        for snapshot in store.list_latest_capability_snapshots():
             provider = ProviderCapabilities.from_dict(snapshot, stale=stale)
             self.register(provider, replace=True)
             restored += 1
