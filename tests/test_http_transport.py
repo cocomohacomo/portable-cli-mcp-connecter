@@ -150,6 +150,24 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+
+    async def test_session_delete_terminates_open_sse_stream(self):
+        session = await self.initialize()
+        stream_reader, stream_writer, status, _ = await self.request(
+            "GET", session=session, accept="text/event-stream", last_event_id=0
+        )
+        self.assertEqual(status, 200)
+        _, delete_writer, delete_status, _ = await self.request(
+            "DELETE", session=session
+        )
+        self.assertEqual(delete_status, 200)
+        delete_writer.close()
+        await delete_writer.wait_closed()
+        remaining = await asyncio.wait_for(stream_reader.read(), 3)
+        self.assertEqual(remaining, b"")
+        stream_writer.close()
+        await stream_writer.wait_closed()
+
     async def test_tools_call_progress_is_forwarded_to_session_sse(self):
         session = await self.initialize()
         stream_reader, stream_writer, status, headers = await self.request(
