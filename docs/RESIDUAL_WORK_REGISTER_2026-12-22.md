@@ -1,0 +1,103 @@
+# Residual Work Register and Implementation Batch 2026-12-22
+
+This register separates code that exists from integration and validation that
+has not been completed. A protocol primitive is not evidence that a running
+provider worker is connected or production-ready.
+
+## Implemented in this batch
+
+- Added `worker_protocol.py`: versioned worker identity and message envelopes.
+- Added generation fencing so a response from a replaced worker is rejected.
+- Added duplicate terminal-response suppression and contiguous stream sequence
+  validation.
+- Added focused unit tests for round trips, stale generations, duplicate
+  terminal messages, stream ordering, and unsupported message kinds.
+
+These changes define a protocol contract only. They do not yet launch a worker,
+open an IPC channel, or route provider calls.
+
+## Residual work register
+
+| Priority | Area | Remaining work | Acceptance evidence |
+|---|---|---|---|
+| P0 | Worker IPC | Connect Guardian startup handshake to authenticated IPC endpoint | Integration test starts a worker and verifies identity + secret |
+| P0 | Worker IPC | Implement supervisor-side worker proxy for invoke, stream, cancel, health, shutdown | Contract tests against a fake worker |
+| P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
+| P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
+| P0 | Lifecycle | Ensure Guardian reaps the full process tree on all supported OSes | Windows Job Object + POSIX process-group tests |
+| P0 | MCP | Implement negotiated Streamable HTTP response modes and SSE event delivery | MCP protocol conformance tests |
+| P0 | MCP | Add resumable event IDs, replay bounds, and disconnect cancellation semantics | reconnect/replay tests |
+| P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
+| P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
+| P1 | Claude | Complete SDK session lifecycle, permissions, hooks, tools, MCP controls | SDK fake + authenticated live CLI tests |
+| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping | ACP conformance fixture tests |
+| P1 | Security | Bind ApprovalBroker to all provider permission requests and audit decisions | allow/deny/expiry/race tests |
+| P1 | Security | Credential vault, rotation, revocation, backup and recovery | threat-model and recovery tests |
+| P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
+| P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
+| P2 | Portability | USB filesystem, sudden removal, safe-eject and WAL compatibility | physical test matrix |
+| P2 | Release | Packaging, upgrade, rollback and clean-machine install | release artifact smoke tests |
+
+## Ordered implementation batches
+
+### Batch A: Worker process boundary (next)
+
+1. Define worker launch configuration and ephemeral IPC secret handoff.
+2. Start the provider worker under Guardian and verify its hello/ready handshake.
+3. Add a proxy implementing the NativeAdapter contract over IPC.
+4. Route invoke, stream, cancel, health and close through that proxy.
+5. Apply deadlines, bounded concurrency, backpressure, and request correlation.
+6. Mark all in-flight requests UNKNOWN when worker death makes the outcome
+   uncertain. Never automatically replay non-idempotent operations.
+7. Add fault injection for abrupt exit, delayed response, duplicate response,
+   stale generation, malformed frame, and consumer disconnect.
+
+### Batch B: MCP streaming transport
+
+1. Implement negotiated Streamable HTTP semantics rather than an ad-hoc SSE
+   endpoint.
+2. Add SSE event streams, event IDs, bounded replay, and resume behavior.
+3. Propagate disconnect and cancellation without claiming provider cancellation
+   unless the native adapter confirms it.
+4. Add protocol conformance and hostile-input tests.
+
+### Batch C: Runtime and provider parity
+
+1. Load adapters only from validated provider configuration.
+2. Perform native handshake and behavior probes.
+3. Publish only individually verified capabilities as AVAILABLE.
+4. Preserve provider-specific sessions, permission requests, hooks, tools,
+   terminal, filesystem, diffs, and elicitation semantics.
+5. Maintain a per-provider parity matrix with explicit unsupported/TUI-only
+   entries.
+
+### Batch D: release hardening
+
+1. Windows Job Objects and POSIX process-group cleanup.
+2. Cross-process health and heartbeat.
+3. Credential lifecycle and encrypted vault for officially supported credential
+   types only. Never scrape OS keychains or copy raw keychain secrets.
+4. Tunnel provider abstraction; no remote exposure until authentication,
+   origin policy, revocation and protocol behavior are verified.
+5. USB filesystem and safe-eject testing.
+
+## Non-negotiable invariants
+
+- Unknown or partially verified capabilities are never published as AVAILABLE.
+- A worker generation change invalidates every message from the old generation.
+- Duplicate request IDs never trigger a second provider execution.
+- A timeout, worker crash, or disconnect with uncertain provider outcome becomes
+  UNKNOWN, not a retry.
+- Provider permission prompts fail closed unless an explicit, unexpired approval
+  is present.
+- No tunnel exposure while the full transport authentication and origin policy
+  are incomplete.
+- CI success is not a substitute for authenticated live-provider tests or
+  physical USB/filesystem tests.
+
+## Validation status
+
+The worker protocol tests have been added but have not yet been executed in this
+GitHub-only editing pass. The current branch CI must complete before this batch
+is marked validated. Do not merge this branch until all required CI jobs pass
+and the remaining integration boundaries are accurately represented in docs.
