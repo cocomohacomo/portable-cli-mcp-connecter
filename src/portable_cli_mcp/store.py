@@ -283,6 +283,13 @@ class StateStore:
                 raise StoreError(f"Run not found: {run_id}")
             return dict(row)
 
+    def get_run_by_request_id(self, request_id: str) -> dict[str, Any]:
+        with self._lock, self._connection() as db:
+            row = db.execute("SELECT * FROM runs WHERE request_id=?", (request_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"Run not found for request_id: {request_id}")
+            return dict(row)
+
     def get_events(self, run_id: str, after_sequence: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         if not 1 <= limit <= 5000:
             raise ValueError("limit must be between 1 and 5000")
