@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from portable_cli_mcp.adapter import AdapterHealth, AdapterHost, AdapterRequest, AdapterResult
+from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, AdapterRequest, AdapterResult
 from portable_cli_mcp.bridge import SessionEventBridge
 from portable_cli_mcp.capabilities import Capability, CapabilityRegistry, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.gateway import GatewayAuthorizationError, MCPGatewayService
@@ -29,8 +29,8 @@ class FakeAdapter:
         return AdapterResult(request.request_id, "completed", {"accepted": True})
 
     async def stream(self, request):
-        if False:
-            yield None
+        yield AdapterEvent("delta-1", 0, "message.delta", {"text": "hello"})
+        yield AdapterEvent("done-1", 1, "message.completed", {"text": "hello"})
 
     async def cancel(self, request_id):
         return True
@@ -85,6 +85,55 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_capability_is_not_published(self):
         self.assertNotIn("demo__session__fork", [x["name"] for x in self.gateway.list_tools("valid")])
+
+
+    async def test_progress_token_streams_provider_events_to_publisher(self):
+        notifications = []
+
+        async def publish(message):
+            notifications.append(message)
+
+        result = await self.gateway.call_tool(
+            "valid", "demo", "session.send",
+            {"request_id": "g-stream", "arguments": {"prompt": "hello"}},
+            progress_token="progress-1",
+            event_publisher=publish,
+        )
+        self.assertFalse(result["duplicate"])
+        self.assertEqual(result["run"]["state"], "succeeded")
+        self.assertEqual(result["result"], {"streamed_events": 2, "streaming": True})
+        self.assertEqual(
+            [item["method"] for item in notifications],
+            [
+                "notifications/message", "notifications/progress",
+                "notifications/message", "notifications/progress",
+            ],
+        )
+        self.assertEqual(
+            notifications[1]["params"]["progressToken"], "progress-1"
+        )
+        self.assertEqual(
+            notifications[2]["params"]["data"]["event_type"], "message.completed"
+        )
+
+    async def test_duplicate_stream_does_not_republish_historical_events(self):
+        notifications = []
+
+        async def publish(message):
+            notifications.append(message)
+
+        arguments = {"request_id": "g-stream-duplicate", "arguments": {"prompt": "hello"}}
+        await self.gateway.call_tool(
+            "valid", "demo", "session.send", arguments,
+            progress_token=1, event_publisher=publish,
+        )
+        first_count = len(notifications)
+        duplicate = await self.gateway.call_tool(
+            "valid", "demo", "session.send", arguments,
+            progress_token=2, event_publisher=publish,
+        )
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(len(notifications), first_count)
 
     async def test_capability_read_is_scoped(self):
         self.assertEqual(len(self.gateway.read_capabilities("valid")["providers"]), 1)
