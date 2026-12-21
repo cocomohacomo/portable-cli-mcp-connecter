@@ -52,6 +52,10 @@ class Capability:
     evidence: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "status", CapabilityStatus(self.status))
+        except ValueError as exc:
+            raise CapabilityError(f"Invalid capability status: {self.status!r}") from exc
         if not _ID_RE.fullmatch(self.capability_id):
             raise CapabilityError(f"Invalid capability id: {self.capability_id!r}")
         if not self.title.strip():
@@ -110,6 +114,8 @@ class ProviderCapabilities:
         ):
             if not value.strip():
                 raise CapabilityError(f"{name} must not be empty")
+        if not all(isinstance(item, Capability) for item in self.capabilities):
+            raise CapabilityError("capabilities must contain Capability objects")
         ids = [item.capability_id for item in self.capabilities]
         if len(ids) != len(set(ids)):
             raise CapabilityError("Capability IDs must be unique within a provider")
