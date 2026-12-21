@@ -160,6 +160,25 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(duplicate["duplicate"])
         self.assertEqual(len(notifications), first_count)
 
+
+    async def test_scoped_cancel_tool_uses_durable_run(self):
+        run, _ = self.store.create_run(
+            "g-cancel-tool", "demo",
+            {"operation": "session.send", "payload": {}, "session_id": None,
+             "deadline": None, "idempotency_key": None, "timeout_seconds": None},
+        )
+        self.store.transition(run["run_id"], "persisted")
+        self.store.transition(run["run_id"], "starting")
+        self.store.transition(run["run_id"], "running")
+        with self.assertRaises(GatewayAuthorizationError):
+            await self.gateway.cancel_tool(
+                "invalid", "demo", "session.send", "g-cancel-tool"
+            )
+        outcome = await self.gateway.cancel_tool(
+            "valid", "demo", "session.send", "g-cancel-tool"
+        )
+        self.assertEqual(outcome["state"], "cancelled")
+
     async def test_capability_read_is_scoped(self):
         self.assertEqual(len(self.gateway.read_capabilities("valid")["providers"]), 1)
         self.assertEqual(self.gateway.read_capabilities("invalid")["providers"], [])
