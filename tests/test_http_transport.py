@@ -6,10 +6,28 @@ from portable_cli_mcp.http_transport import MCPStreamableHTTPServer
 
 
 class FakeGateway:
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = False
+
+        class FakeStore:
+            def get_run_by_request_id(inner_self, request_id):
+                return {"run_id": request_id, "state": "cancelled", "error_code": None}
+
+        class FakeBridge:
+            store = FakeStore()
+
+        self.bridge = FakeBridge()
+
     def list_tools(self, _token):
         return []
 
-    async def call_tool(self, _token, _provider, _capability, _arguments, **kwargs):
+    async def call_tool(self, _token, _provider, _capability, arguments, **kwargs):
+        if arguments.get("request_id") == "cancel-http":
+            self.started.set()
+            await self.release.wait()
+            return {"ok": True}
         publisher = kwargs.get("event_publisher")
         if publisher is not None:
             await publisher({
@@ -18,6 +36,11 @@ class FakeGateway:
                 "params": {"progressToken": kwargs.get("progress_token"), "progress": 1},
             })
         return {"ok": True}
+
+    async def cancel_tool(self, _token, _provider, _capability, _request_id):
+        self.cancelled = True
+        self.release.set()
+        return {"run_id": "cancel-http", "state": "cancelled", "error_code": None}
 
 
 class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +181,50 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"progress-http", frame)
         stream_writer.close()
         await stream_writer.wait_closed()
+
+
+    async def test_notifications_cancelled_stops_active_tool_call(self):
+        session = await self.initialize()
+        body = {
+            "jsonrpc": "2.0",
+            "id": "tool-call-1",
+            "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"request_id": "cancel-http", "arguments": {}},
+            },
+        }
+        raw = json.dumps(body).encode("utf-8")
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write((
+            f"POST /mcp HTTP/1.1\\r\\nHost: 127.0.0.1:{self.port}\\r\\n"
+            "Authorization: Bearer test-token\\r\\nContent-Type: application/json\\r\\n"
+            f"Mcp-Session-Id: {session}\\r\\nAccept: application/json\\r\\n"
+            f"Content-Length: {len(raw)}\\r\\nConnection: close\\r\\n\\r\\n"
+        ).encode("ascii") + raw)
+        await writer.drain()
+        await asyncio.wait_for(self.server.gateway.started.wait(), 3)
+
+        cancel_reader, cancel_writer, status, _ = await self.request(
+            "POST",
+            {"jsonrpc": "2.0", "method": "notifications/cancelled",
+             "params": {"requestId": "tool-call-1", "reason": "user cancelled"}},
+            session=session,
+        )
+        self.assertEqual(status, 202)
+        cancel_writer.close()
+        await cancel_writer.wait_closed()
+        response_head = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 3)
+        headers = {}
+        for line in response_head.decode("latin-1").split("\\r\\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.lower()] = value.strip()
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertTrue(self.server.gateway.cancelled)
+        self.assertEqual(response["result"]["structuredContent"]["run"]["state"], "cancelled")
+        writer.close()
+        await writer.wait_closed()
 
     async def test_rejects_replay_outside_bounded_window(self):
         session = await self.initialize()
