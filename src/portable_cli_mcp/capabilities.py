@@ -122,6 +122,35 @@ class ProviderCapabilities:
         object.__setattr__(self, "capabilities", tuple(self.capabilities))
         object.__setattr__(self, "diagnostics", tuple(str(x) for x in self.diagnostics))
 
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any], *, stale: bool = False) -> "ProviderCapabilities":
+        capabilities = []
+        for item in value.get("capabilities", []):
+            status = CapabilityStatus.UNKNOWN if stale else CapabilityStatus(item.get("status", "unknown"))
+            capabilities.append(Capability(
+                capability_id=item["id"],
+                title=item["title"],
+                status=status,
+                interface=item.get("interface", "unknown"),
+                description=item.get("description", ""),
+                input_schema=item.get("input_schema", {}),
+                output_schema=item.get("output_schema", {}),
+                limitations=tuple(item.get("limitations", ())),
+                evidence=tuple(item.get("evidence", ())),
+            ))
+        diagnostics = list(value.get("diagnostics", ()))
+        if stale:
+            diagnostics.append("Persisted manifest restored as stale; fresh provider probe required")
+        return cls(
+            provider_id=value["provider_id"],
+            provider_version=value["provider_version"],
+            adapter_version=value["adapter_version"],
+            primary_interface=value["primary_interface"],
+            capabilities=tuple(capabilities),
+            detected_at=value.get("detected_at", datetime.now(timezone.utc).isoformat()),
+            diagnostics=tuple(diagnostics),
+        )
+
     def get(self, capability_id: str) -> Capability | None:
         return next((item for item in self.capabilities if item.capability_id == capability_id), None)
 
@@ -178,6 +207,22 @@ class CapabilityRegistry:
 
     def snapshot(self) -> dict[str, Any]:
         return {"schema_version": 1, "providers": [p.to_dict() for p in self.list_providers()]}
+
+    def restore_from_store(self, store: Any, *, stale: bool = True) -> int:
+        """Restore persisted manifests for inspection; stale entries are non-executable."""
+        restored = 0
+        with store._connection() as db:
+            rows = db.execute(
+                """SELECT snapshot_json FROM capability_manifests AS current
+                   WHERE created_at=(SELECT MAX(created_at) FROM capability_manifests
+                                     WHERE provider_id=current.provider_id)"""
+            ).fetchall()
+        for row in rows:
+            snapshot = json.loads(row["snapshot_json"])
+            provider = ProviderCapabilities.from_dict(snapshot, stale=stale)
+            self.register(provider, replace=True)
+            restored += 1
+        return restored
 
     @classmethod
     def from_providers(cls, providers: Iterable[ProviderCapabilities]) -> "CapabilityRegistry":
