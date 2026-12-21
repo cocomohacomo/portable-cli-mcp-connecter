@@ -12,6 +12,7 @@ import asyncio
 import json
 import secrets
 import hashlib
+from collections import deque
 from urllib.parse import urlsplit
 from typing import Any, Callable
 
@@ -35,6 +36,10 @@ class MCPStreamableHTTPServer:
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
+        self._events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=512)
+        self._event_id = 0
+        self._event_condition = asyncio.Condition()
+        self._sse_writers: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> None:
         if self._server is not None:
@@ -51,12 +56,77 @@ class MCPStreamableHTTPServer:
             await self._server.wait_closed()
             self._server = None
         self._sessions.clear()
+        for writer in tuple(self._sse_writers):
+            writer.close()
+        self._sse_writers.clear()
+
+    async def publish_event(self, message: dict[str, Any]) -> int:
+        \"\"\"Publish a JSON-RPC message to connected GET streams and replay buffer.\"\"\"
+        if not isinstance(message, dict) or message.get(\"jsonrpc\") != \"2.0\":
+            raise ValueError(\"SSE event must be a JSON-RPC 2.0 object\")
+        encoded = json.dumps(message, ensure_ascii=False, separators=(\",\", \":\"))
+        if len(encoded.encode(\"utf-8\")) > self.max_body_bytes:
+            raise ValueError(\"SSE event exceeds configured size limit\")
+        async with self._event_condition:
+            self._event_id += 1
+            event_id = self._event_id
+            self._events.append((event_id, dict(message)))
+            self._event_condition.notify_all()
+            return event_id
+
+    async def _sse_stream(self, writer: asyncio.StreamWriter, last_event_id: int) -> None:
+        self._sse_writers.add(writer)
+        writer.write((\"HTTP/1.1 200 OK\\r\\n\"
+                       \"Content-Type: text/event-stream\\r\\n\"
+                       \"Cache-Control: no-cache, no-store\\r\\n\"
+                       \"Connection: keep-alive\\r\\n\"
+                       \"MCP-Protocol-Version: 2025-03-26\\r\\n\\r\\n\").encode(\"ascii\"))
+        await writer.drain()
+        cursor = last_event_id
+        try:
+            while not writer.is_closing():
+                async with self._event_condition:
+                    if self._events and cursor < self._events[0][0] - 1:
+                        writer.write(b\"event: reset\\ndata: {\\\"reason\\\":\\\"replay_window_expired\\\"}\\n\\n\")
+                        await writer.drain()
+                        return
+                    pending = [(event_id, message) for event_id, message in self._events if event_id > cursor]
+                    if not pending:
+                        try:
+                            await asyncio.wait_for(self._event_condition.wait(), 15.0)
+                        except TimeoutError:
+                            pending = []
+                        else:
+                            pending = [(event_id, message) for event_id, message in self._events if event_id > cursor]
+                if not pending:
+                    writer.write(b\": keep-alive\\n\\n\")
+                    await writer.drain()
+                    continue
+                for event_id, message in pending:
+                    data = json.dumps(message, ensure_ascii=False, separators=(\",\", \":\"))
+                    writer.write(f\"id: {event_id}\\nevent: message\\ndata: {data}\\n\\n\".encode(\"utf-8\"))
+                    cursor = event_id
+                await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            return
+        finally:
+            self._sse_writers.discard(writer)
+
+    async def _sse_response(self, writer, payload: Any, headers: dict[str, str] | None = None):
+        data = json.dumps(payload, ensure_ascii=False, separators=(\",\", \":\"))
+        extra = {\"Content-Type\": \"text/event-stream\", \"Cache-Control\": \"no-store\",
+                 \"Connection\": \"close\"}
+        extra.update(headers or {})
+        writer.write((\"HTTP/1.1 200 OK\\r\\n\" +
+                      \"\".join(f\"{k}: {v}\\r\\n\" for k, v in extra.items()) +
+                      \\"\\r\\n\").encode(\"ascii\") + f\"event: message\\ndata: {data}\\n\\n\".encode(\"utf-8\"))
+        await writer.drain()
 
     async def _response(self, writer, status: int, payload: Any = None, headers: dict[str, str] | None = None):
         body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         phrases = {200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized",
                    403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
-                   413: "Payload Too Large", 500: "Internal Server Error"}
+                   409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
         extra = {"Content-Type": "application/json", "Content-Length": str(len(body)),
                  "Cache-Control": "no-store", "Connection": "close"}
         extra.update(headers or {})
@@ -104,6 +174,22 @@ class MCPStreamableHTTPServer:
                     "localhost", "127.0.0.1", "::1"
                 ):
                     await self._response(writer, 403, {"error": "Origin not allowed"}); return
+            if method == "GET":
+                session = headers.get("mcp-session-id", "")
+                if self._sessions.get(session) != hashlib.sha256(token.encode()).hexdigest():
+                    await self._response(writer, 404, {"error": "valid MCP session required"}); return
+                if "text/event-stream" not in headers.get("accept", ""):
+                    await self._response(writer, 406, {"error": "GET requires text/event-stream"}); return
+                try:
+                    last_event_id = int(headers.get("last-event-id", "0"))
+                except ValueError:
+                    await self._response(writer, 400, {"error": "invalid Last-Event-ID"}); return
+                if last_event_id < 0:
+                    await self._response(writer, 400, {"error": "invalid Last-Event-ID"}); return
+                if self._events and last_event_id < self._events[0][0] - 1:
+                    await self._response(writer, 409, {"error": "event replay window expired"}); return
+                await self._sse_stream(writer, last_event_id)
+                return
             if method == "DELETE":
                 session = headers.get("mcp-session-id", "")
                 if self._sessions.get(session) != hashlib.sha256(token.encode()).hexdigest():
@@ -111,8 +197,11 @@ class MCPStreamableHTTPServer:
                 self._sessions.pop(session, None)
                 await self._response(writer, 200); return
             if method != "POST":
-                await self._response(writer, 405, {"error": "POST or DELETE required"},
-                                     {"Allow": "POST, DELETE"}); return
+                await self._response(writer, 405, {"error": "GET, POST or DELETE required"},
+                                     {"Allow": "GET, POST, DELETE"}); return
+            accept = headers.get("accept", "application/json")
+            if "application/json" not in accept and "text/event-stream" not in accept:
+                await self._response(writer, 406, {"error": "Accept must include application/json or text/event-stream"}); return
             try:
                 length = int(headers.get("content-length", "-1"))
             except ValueError:
@@ -158,7 +247,11 @@ class MCPStreamableHTTPServer:
                     "error":{"code":-32601,"message":"method not found"}}); return
             if rpc_id is None:
                 await self._response(writer, 202, None); return
-            await self._response(writer, 200, {"jsonrpc":"2.0","id":rpc_id,"result":result}, response_headers)
+            response_message = {"jsonrpc":"2.0","id":rpc_id,"result":result}
+            if "text/event-stream" in accept and "application/json" not in accept:
+                await self._sse_response(writer, response_message, response_headers)
+            else:
+                await self._response(writer, 200, response_message, response_headers)
         except GatewayAuthorizationError:
             await self._response(writer, 403, {"error": "insufficient scope"})
         except (ValueError, TypeError, json.JSONDecodeError, asyncio.IncompleteReadError) as exc:
