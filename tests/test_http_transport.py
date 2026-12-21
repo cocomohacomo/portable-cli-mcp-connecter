@@ -97,6 +97,28 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+    async def test_sse_replay_isolated_per_mcp_session(self):
+        first = await self.initialize()
+        second = await self.initialize()
+        first_id = await self.server.publish_event(
+            {"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "first"}},
+            token="test-token", session_id=first,
+        )
+        second_id = await self.server.publish_event(
+            {"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "second"}},
+            token="test-token", session_id=second,
+        )
+        self.assertEqual(first_id, 1)
+        self.assertEqual(second_id, 1)
+        self.assertEqual(len(self.server._events[first]), 1)
+        self.assertEqual(len(self.server._events[second]), 1)
+        with self.assertRaises(ValueError):
+            await self.server.publish_event(
+                {"jsonrpc": "2.0", "method": "notifications/message"},
+                token="test-token", session_id="not-a-session",
+            )
+
     async def test_rejects_replay_outside_bounded_window(self):
         session = await self.initialize()
         for index in range(513):
