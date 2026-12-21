@@ -109,9 +109,13 @@ class StoreTests(unittest.TestCase):
         import sqlite3
 
         legacy_path = Path(self.tmp.name) / "legacy.sqlite3"
-        with sqlite3.connect(legacy_path) as db:
-            db.execute("CREATE TABLE schema_meta (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL)")
-            db.execute("INSERT INTO schema_meta(singleton, version) VALUES(1, 1)")
+        legacy = sqlite3.connect(legacy_path)
+        try:
+            legacy.execute("CREATE TABLE schema_meta (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL)")
+            legacy.execute("INSERT INTO schema_meta(singleton, version) VALUES(1, 1)")
+            legacy.commit()
+        finally:
+            legacy.close()
         upgraded = StateStore(legacy_path)
         with upgraded._connection() as db:
             version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
