@@ -137,7 +137,12 @@ class AdapterWorkerRPCServer:
         if item is None:
             raise IPCError("unknown stream")
         queue, task = item
-        value = await queue.get()
+        try:
+            value = await asyncio.wait_for(queue.get(), timeout=15.0)
+        except TimeoutError:
+            # Bound each IPC handler even when the provider is quiet. The client
+            # may poll again without pinning a server connection indefinitely.
+            return {"pending": True}
         if value.get("done") or value.get("error"):
             self._streams.pop(stream_id, None)
             self._stream_slots.release()
@@ -215,6 +220,8 @@ class AdapterWorkerRPCProxy:
         try:
             while True:
                 item = await self._client.call("adapter.stream.next", {"stream_id": stream_id})
+                if item.get("pending"):
+                    continue
                 if item.get("done"):
                     return
                 if item.get("error"):
