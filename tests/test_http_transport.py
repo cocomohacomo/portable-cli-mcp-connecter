@@ -176,7 +176,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         await response_reader.readexactly(int(post_headers["content-length"]))
         response_writer.close()
         await response_writer.wait_closed()
-        frame = await asyncio.wait_for(stream_reader.readuntil(b"\\n\\n"), 3)
+        frame = await asyncio.wait_for(stream_reader.readuntil(b"\n\n"), 3)
         self.assertIn(b"notifications/progress", frame)
         self.assertIn(b"progress-http", frame)
         stream_writer.close()
@@ -197,10 +197,10 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         raw = json.dumps(body).encode("utf-8")
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         writer.write((
-            f"POST /mcp HTTP/1.1\\r\\nHost: 127.0.0.1:{self.port}\\r\\n"
-            "Authorization: Bearer test-token\\r\\nContent-Type: application/json\\r\\n"
-            f"Mcp-Session-Id: {session}\\r\\nAccept: application/json\\r\\n"
-            f"Content-Length: {len(raw)}\\r\\nConnection: close\\r\\n\\r\\n"
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            f"Mcp-Session-Id: {session}\r\nAccept: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
         ).encode("ascii") + raw)
         await writer.drain()
         await asyncio.wait_for(self.server.gateway.started.wait(), 3)
@@ -214,9 +214,9 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 202)
         cancel_writer.close()
         await cancel_writer.wait_closed()
-        response_head = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 3)
+        response_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
         headers = {}
-        for line in response_head.decode("latin-1").split("\\r\\n")[1:]:
+        for line in response_head.decode("latin-1").split("\r\n")[1:]:
             if ":" in line:
                 key, value = line.split(":", 1)
                 headers[key.lower()] = value.strip()
