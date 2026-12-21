@@ -210,7 +210,7 @@ class StateStore:
             existing = db.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
             if existing:
                 if (existing["run_id"] != run_id or existing["event_type"] != event_type
-                        or existing["payload_json"] != self._json(payload)):
+                        or existing["payload_json"] != self._json(redact_sensitive(payload))):
                     db.rollback()
                     raise StoreError("event_id was reused with conflicting event data")
                 db.commit()
