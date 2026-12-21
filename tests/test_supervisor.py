@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import tempfile
 import unittest
 
 from portable_cli_mcp.supervisor import ChildSpec, Supervisor
@@ -59,6 +60,40 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.worker["identity"]["provider_id"], "fake")
         await supervisor.stop()
         self.assertEqual(supervisor.statuses[0].state, "stopped")
+
+    async def test_guardian_drains_worker_stdout_after_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = directory + "/stdin-closed"
+            code = (
+                "import json,sys,pathlib; cfg=json.loads(sys.stdin.readline()); "
+                "print(json.dumps({'ready': True, 'port': 43210, "
+                "'identity': {'provider_id': cfg['provider_id'], 'pid': 1, "
+                "'generation': 'test-generation', 'protocol_version': 1}}), flush=True); "
+                "sys.stdout.write('x' * 2000000); sys.stdout.flush(); "
+                "sys.stdin.read(); pathlib.Path(" + repr(marker) + ").write_text('closed')"
+            )
+            guardian = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "portable_cli_mcp.guardian",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert guardian.stdin is not None and guardian.stdout is not None
+            guardian.stdin.write((json.dumps({
+                "argv": [sys.executable, "-c", code],
+                "startup_payload": {"provider_id": "fake", "ipc_secret": "x" * 48},
+                "startup_timeout": 5,
+                "shutdown_grace_seconds": 2,
+            }) + "\\n").encode())
+            await guardian.stdin.drain()
+            ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
+            self.assertTrue(ready["ready"])
+            guardian.stdin.write(b"STOP\\n")
+            await guardian.stdin.drain()
+            await asyncio.wait_for(guardian.wait(), timeout=5)
+            self.assertEqual(guardian.returncode, 0)
+            with open(marker, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "closed")
 
     async def test_restart_budget_is_bounded(self):
         supervisor = Supervisor([
