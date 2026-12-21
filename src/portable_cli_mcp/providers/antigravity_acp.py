@@ -158,6 +158,7 @@ class AntigravityACPAdapter:
         self.request_timeout = request_timeout
         self.client: ACPStdioClient | None = None
         self._sessions: set[str] = set()
+        self._active_sessions: dict[str, str] = {}
         self._event_seq = 0
         self._prompt_lock = asyncio.Lock()
         self._started = False
@@ -198,8 +199,8 @@ class AntigravityACPAdapter:
             if not isinstance(workspace_uri, str):
                 raise ValueError("cwd must be a string")
             from pathlib import Path
-            uri = Path(workspace_uri).expanduser().resolve().as_uri()
-            result = await client.request("session/new", {"cwd": uri, "mcpServers": []})
+            cwd = str(Path(workspace_uri).expanduser().resolve())
+            result = await client.request("session/new", {"cwd": cwd, "mcpServers": []})
             session_id = result.get("sessionId")
             if not isinstance(session_id, str):
                 raise ACPProtocolError("session/new returned no sessionId")
@@ -225,7 +226,8 @@ class AntigravityACPAdapter:
             option = "mode" if request.operation.endswith("mode") else "model"
             method = "session/set_mode" if option == "mode" else "session/set_model"
             value = request.payload.get(option)
-            result = await client.request(method, {"sessionId": session_id, option: value})
+            wire_option = "modeId" if option == "mode" else "modelId"
+            result = await client.request(method, {"sessionId": session_id, wire_option: value})
             return AdapterResult(request.request_id, "completed", result, session_id)
         raise AdapterError(f"Unsupported Antigravity ACP operation: {request.operation}")
 
@@ -238,6 +240,7 @@ class AntigravityACPAdapter:
         if not isinstance(session_id, str) or not isinstance(prompt, str):
             raise ValueError("session_id and prompt are required")
         self._event_seq = 0
+        self._active_sessions[request.request_id] = session_id
         async def emit(event_type: str, payload: Mapping[str, Any]):
             self._event_seq += 1
             return AdapterEvent(f"agy-{request.request_id}-{self._event_seq}", self._event_seq, event_type, dict(payload))
