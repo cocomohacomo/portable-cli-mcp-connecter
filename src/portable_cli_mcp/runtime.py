@@ -66,6 +66,8 @@ class Runtime:
         self.recovered_runs = 0
         self.instance_lock = InstanceLock(self.data_dir / "runtime.lock")
         self._started = False
+        self._worker_monitor_task = None
+        self._registered_workers: set[str] = set()
 
     async def start(self) -> None:
         self.instance_lock.acquire()
@@ -87,7 +89,11 @@ class Runtime:
                     self._worker_secrets[provider_id], expected_identity=identity,
                 )
                 await self.adapter_host.start_adapter(proxy)
+                self._registered_workers.add(provider_id)
             self._started = True
+            if self._registered_workers:
+                import asyncio
+                self._worker_monitor_task = asyncio.create_task(self._monitor_workers())
         except BaseException:
             try:
                 await self.adapter_host.close()
@@ -98,9 +104,35 @@ class Runtime:
                     self.instance_lock.release()
             raise
 
+    async def _monitor_workers(self) -> None:
+        import asyncio
+        try:
+            while self._registered_workers:
+                await asyncio.sleep(0.2)
+                statuses = {item.name: item for item in self.supervisor.statuses}
+                for provider_id in tuple(self._registered_workers):
+                    name = self._worker_names[provider_id]
+                    status = statuses.get(name)
+                    if status is not None and status.state == "running":
+                        continue
+                    self._registered_workers.discard(provider_id)
+                    try:
+                        await self.adapter_host.remove_adapter(provider_id)
+                    except Exception:
+                        # The worker is already gone; capability admission is removed
+                        # in remove_adapter.finally even if remote close cannot complete.
+                        pass
+                    self.store.mark_provider_interrupted_unknown(provider_id)
+        except asyncio.CancelledError:
+            raise
+
     async def stop(self) -> Path:
         try:
             shutdown_errors = []
+            if self._worker_monitor_task is not None:
+                self._worker_monitor_task.cancel()
+                await __import__("asyncio").gather(self._worker_monitor_task, return_exceptions=True)
+                self._worker_monitor_task = None
             try:
                 await self.adapter_host.close()
             except BaseException as exc:
@@ -122,6 +154,7 @@ class Runtime:
             return backup
         finally:
             self._started = False
+            self._registered_workers.clear()
             self.instance_lock.release()
 
     def health(self) -> dict[str, object]:
