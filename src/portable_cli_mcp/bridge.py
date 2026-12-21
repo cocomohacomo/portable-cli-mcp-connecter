@@ -19,6 +19,7 @@ def _request_payload(request: AdapterRequest) -> dict[str, Any]:
         "session_id": request.session_id,
         "deadline": request.deadline,
         "idempotency_key": request.idempotency_key,
+        "timeout_seconds": request.timeout_seconds,
     }
 
 
