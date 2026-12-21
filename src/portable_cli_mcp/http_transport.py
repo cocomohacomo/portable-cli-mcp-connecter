@@ -619,6 +619,10 @@ class MCPStreamableHTTPServer:
                 (item for item in self.gateway.list_tools(token) if item.get("name") == tool_name),
                 None,
             )
+            if tool_definition is None:
+                await self._response(writer, 404, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32601, "message": "tool not found"}})
+                return
             if tool_definition is not None:
                 raw_for_headers = (
                     arguments.get("arguments")
