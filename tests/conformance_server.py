@@ -54,7 +54,7 @@ class ConformanceGateway:
                 "inputSchema": {"type": "object", "properties": {}},
             },
             {
-                "name": "test_custom_header",
+                "name": "test_x_mcp_header",
                 "description": "Validate a mirrored region header.",
                 "inputSchema": {
                     "type": "object",
@@ -112,7 +112,7 @@ class ConformanceGateway:
                 },
                 "requestState": "conformance-elicitation",
             }
-        if _capability == "test_custom_header":
+        if _capability == "test_x_mcp_header":
             return {
                 "content": [{"type": "text", "text": f"region={raw.get('region', '<none>')}"}],
                 "isError": False,
