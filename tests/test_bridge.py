@@ -7,6 +7,7 @@ from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, A
 from portable_cli_mcp.bridge import SessionEventBridge
 from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.store import StateStore
+from portable_cli_mcp.ipc import IPCError
 
 
 class FakeAdapter:
@@ -123,6 +124,27 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         run = self.store.get_run(self._run_id("req-timeout"))
         self.assertEqual(run["state"], "unknown")
         self.assertEqual(run["error_code"], "provider_timeout_outcome_unknown")
+
+
+    async def test_worker_ipc_failure_is_unknown_not_failed(self):
+        await self.host.close()
+
+        class DisconnectedAdapter(FakeAdapter):
+            async def invoke(self, request):
+                self.calls += 1
+                raise IPCError("worker connection lost")
+
+        adapter = DisconnectedAdapter()
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(adapter)
+        self.bridge = SessionEventBridge(self.store, self.host)
+        with self.assertRaises(IPCError):
+            await self.bridge.execute(
+                "fake", AdapterRequest("req-worker-disconnect", "session.send", {})
+            )
+        run = self.store.get_run(self._run_id("req-worker-disconnect"))
+        self.assertEqual(run["state"], "unknown")
+        self.assertEqual(run["error_code"], "worker_ipc_outcome_unknown")
 
     async def test_unconfirmed_cancel_becomes_unknown(self):
         await self.host.close()
