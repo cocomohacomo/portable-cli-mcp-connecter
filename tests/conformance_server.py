@@ -28,8 +28,13 @@ class ConformanceGateway:
                 "inputSchema": schema,
             },
             {
-                "name": "test_logging_tool",
+                "name": "test_tool_with_logging",
                 "description": "Emit a log notification when requested.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "test_error_handling",
+                "description": "Return an intentional tool error for conformance tests.",
                 "inputSchema": {"type": "object", "properties": {}},
             },
             {
@@ -61,13 +66,18 @@ class ConformanceGateway:
                     "total": 1,
                 },
             })
-        if _capability == "test_logging_tool" and publisher is not None:
+        if _capability == "test_tool_with_logging" and publisher is not None:
             await publisher({
                 "jsonrpc": "2.0",
                 "method": "notifications/message",
                 "params": {"level": "info", "logger": "conformance", "data": "test log"},
             })
         raw = arguments.get("arguments", {})
+        if _capability == "test_error_handling":
+            return {
+                "content": [{"type": "text", "text": "This tool intentionally returns an error for testing"}],
+                "isError": True,
+            }
         return {
             "content": [{"type": "text", "text": raw.get("text", "hello from MCP")}],
             "isError": False,
