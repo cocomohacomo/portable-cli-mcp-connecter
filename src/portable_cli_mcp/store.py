@@ -100,7 +100,9 @@ class StateStore:
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            journal_mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(journal_mode).lower() != "wal":
+                raise StoreError(f"SQLite WAL mode unavailable; active mode is {journal_mode!r}")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -336,7 +338,7 @@ class StateStore:
                     "changes": json.loads(existing["change_json"]),
                 }
             previous = db.execute(
-                "SELECT * FROM capability_manifests WHERE provider_id=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM capability_manifests WHERE provider_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (provider_id,),
             ).fetchone()
             old_snapshot = json.loads(previous["snapshot_json"]) if previous else None
@@ -394,8 +396,9 @@ class StateStore:
         with self._lock, self._connection() as db:
             rows = db.execute(
                 """SELECT snapshot_json FROM capability_manifests AS current
-                   WHERE created_at=(SELECT MAX(created_at) FROM capability_manifests
-                                     WHERE provider_id=current.provider_id)"""
+                   WHERE manifest_id=(SELECT manifest_id FROM capability_manifests
+                                     WHERE provider_id=current.provider_id
+                                     ORDER BY created_at DESC, rowid DESC LIMIT 1)"""
             ).fetchall()
             return [json.loads(row["snapshot_json"]) for row in rows]
 
@@ -407,7 +410,7 @@ class StateStore:
                 """SELECT manifest_id,provider_id,provider_version,adapter_version,
                           fingerprint,detected_at,previous_fingerprint,change_json,created_at
                    FROM capability_manifests WHERE provider_id=?
-                   ORDER BY created_at DESC LIMIT ?""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT ?""",
                 (provider_id, limit),
             ).fetchall()
             return [
