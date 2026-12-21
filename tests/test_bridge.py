@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,6 +98,26 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         run = self.store.get_run(self._run_id("req-fail"))
         self.assertEqual(run["state"], "failed")
         self.assertEqual(run["error_code"], "RuntimeError")
+
+
+    async def test_provider_timeout_is_recorded_as_unknown_not_failed(self):
+        await self.host.close()
+
+        class SlowAdapter(FakeAdapter):
+            async def invoke(self, request):
+                await asyncio.sleep(0.2)
+                return await super().invoke(request)
+
+        self.host = AdapterHost(store=self.store)
+        await self.host.start_adapter(SlowAdapter())
+        self.bridge = SessionEventBridge(self.store, self.host)
+        with self.assertRaises(TimeoutError):
+            await self.bridge.execute(
+                "fake", AdapterRequest("req-timeout", "session.send", {}, timeout_seconds=0.05)
+            )
+        run = self.store.get_run(self._run_id("req-timeout"))
+        self.assertEqual(run["state"], "unknown")
+        self.assertEqual(run["error_code"], "provider_timeout_outcome_unknown")
 
     async def test_unconfirmed_cancel_becomes_unknown(self):
         await self.host.close()
