@@ -41,7 +41,7 @@ class MCPStreamableHTTPServer:
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
-        self._events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=512)
+        self._events: deque[tuple[int, str, dict[str, Any]]] = deque(maxlen=512)
         self._event_id = 0
         self._event_condition = asyncio.Condition()
         self._sse_writers: set[asyncio.StreamWriter] = set()
@@ -67,44 +67,56 @@ class MCPStreamableHTTPServer:
             writer.close()
         self._sse_writers.clear()
 
-    async def publish_event(self, message: dict[str, Any]) -> int:
-        """Publish a JSON-RPC message to connected GET streams and the replay buffer."""
+    async def publish_event(self, message: dict[str, Any], *, token: str) -> int:
+        """Publish a JSON-RPC message to one bearer identity and its replay buffer."""
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             raise ValueError("SSE event must be a JSON-RPC 2.0 object")
+        if not isinstance(token, str) or not self.token_validator(token):
+            raise ValueError("valid bearer token is required to publish an SSE event")
         encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > self.max_body_bytes:
             raise ValueError("SSE event exceeds configured size limit")
+        token_digest = hashlib.sha256(token.encode()).hexdigest()
         async with self._event_condition:
             self._event_id += 1
             event_id = self._event_id
-            self._events.append((event_id, dict(message)))
+            self._events.append((event_id, token_digest, dict(message)))
             self._event_condition.notify_all()
             return event_id
 
-    async def _sse_stream(self, writer: asyncio.StreamWriter, last_event_id: int) -> None:
+    async def _sse_stream(
+        self,
+        writer: asyncio.StreamWriter,
+        last_event_id: int,
+        token_digest: str,
+    ) -> None:
         self._sse_writers.add(writer)
-        writer.write(
-            (
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache, no-store\r\n"
-                "Connection: keep-alive\r\n"
-                "MCP-Protocol-Version: 2025-03-26\r\n\r\n"
-            ).encode("ascii")
-        )
-        await writer.drain()
         cursor = last_event_id
         try:
+            writer.write(
+                (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache, no-store\r\n"
+                    "Connection: keep-alive\r\n"
+                    "MCP-Protocol-Version: 2025-03-26\r\n\r\n"
+                ).encode("ascii")
+            )
+            await writer.drain()
             while not writer.is_closing():
                 async with self._event_condition:
-                    if self._events and cursor < self._events[0][0] - 1:
+                    visible = [
+                        event_id for event_id, audience, _ in self._events
+                        if audience == token_digest
+                    ]
+                    if visible and cursor < visible[0] - 1:
                         writer.write(b'event: reset\ndata: {"reason":"replay_window_expired"}\n\n')
                         await writer.drain()
                         return
                     pending = [
                         (event_id, message)
-                        for event_id, message in self._events
-                        if event_id > cursor
+                        for event_id, audience, message in self._events
+                        if audience == token_digest and event_id > cursor
                     ]
                     if not pending:
                         try:
@@ -114,8 +126,8 @@ class MCPStreamableHTTPServer:
                         else:
                             pending = [
                                 (event_id, message)
-                                for event_id, message in self._events
-                                if event_id > cursor
+                                for event_id, audience, message in self._events
+                                if audience == token_digest and event_id > cursor
                             ]
                 if not pending:
                     writer.write(b": keep-alive\n\n")
@@ -265,10 +277,11 @@ class MCPStreamableHTTPServer:
                 if last_event_id < 0:
                     await self._response(writer, 400, {"error": "invalid Last-Event-ID"})
                     return
-                if self._events and last_event_id < self._events[0][0] - 1:
+                visible = [event_id for event_id, audience, _ in self._events if audience == token_digest]
+                if visible and last_event_id < visible[0] - 1:
                     await self._response(writer, 409, {"error": "event replay window expired"})
                     return
-                await self._sse_stream(writer, last_event_id)
+                await self._sse_stream(writer, last_event_id, token_digest)
                 return
 
             if method == "DELETE":
