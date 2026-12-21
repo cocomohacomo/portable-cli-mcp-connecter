@@ -124,11 +124,21 @@ def _resume_windows_primary_thread(pid: int) -> None:
         entry = THREADENTRY32()
         entry.dwSize = ctypes.sizeof(entry)
         thread_ids: list[int] = []
+        ctypes.set_last_error(0)
         ok = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        if not ok:
+            error = ctypes.get_last_error()
+            if error != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(error)
         while ok:
             if entry.th32OwnerProcessID == pid:
                 thread_ids.append(int(entry.th32ThreadID))
+            ctypes.set_last_error(0)
             ok = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+            if not ok:
+                error = ctypes.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError(error)
         if len(thread_ids) != 1:
             raise RuntimeError(
                 f"expected one suspended primary thread for pid {pid}, found {len(thread_ids)}"
