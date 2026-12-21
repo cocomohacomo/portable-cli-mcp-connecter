@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 
 from portable_cli_mcp.adapter import (
@@ -88,6 +89,42 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
         await host.close()
         with self.assertRaises(AdapterUnavailable):
             await host.start_adapter(FakeAdapter())
+
+
+    async def test_invoke_timeout_is_enforced(self):
+        class SlowAdapter(FakeAdapter):
+            async def invoke(self, request):
+                await asyncio.sleep(0.2)
+                return await super().invoke(request)
+
+        host = AdapterHost()
+        await host.start_adapter(SlowAdapter())
+        with self.assertRaises(TimeoutError):
+            await host.invoke("fake", AdapterRequest("r-timeout", "session.send", timeout_seconds=0.05))
+        await host.close()
+
+    async def test_close_waits_for_active_invocation(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingAdapter(FakeAdapter):
+            async def invoke(self, request):
+                entered.set()
+                await release.wait()
+                return await super().invoke(request)
+
+        host = AdapterHost()
+        adapter = BlockingAdapter()
+        await host.start_adapter(adapter)
+        invocation = asyncio.create_task(host.invoke("fake", AdapterRequest("r-close", "session.send")))
+        await entered.wait()
+        closing = asyncio.create_task(host.close())
+        await asyncio.sleep(0.01)
+        self.assertFalse(closing.done())
+        release.set()
+        await invocation
+        await closing
+        self.assertTrue(adapter.closed)
 
     async def test_close_unregisters_provider(self):
         host = AdapterHost()
