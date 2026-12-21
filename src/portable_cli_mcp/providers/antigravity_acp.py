@@ -107,6 +107,7 @@ class ACPStdioClient:
                         task = asyncio.create_task(self._answer_server_request(message))
                         self._server_request_tasks.add(task)
                         task.add_done_callback(self._server_request_tasks.discard)
+                        continue
                     try:
                         self._notifications.put_nowait(message)
                     except asyncio.QueueFull:
