@@ -1,0 +1,33 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from portable_cli_mcp.config import ConfigError, RuntimeConfig, atomic_write_json, initialize_layout, load_config
+
+
+class ConfigTests(unittest.TestCase):
+    def test_rejects_path_escape_and_shell_string(self):
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"data_dir": "../outside"})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"adapters": {"claude": "claude -p"}})
+
+    def test_initialize_and_load_default_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initialize_layout(root)
+            config = load_config(root)
+            self.assertEqual(config.schema_version, 1)
+            self.assertTrue((root / "data").is_dir())
+            self.assertTrue((root / "config" / "runtime.json").is_file())
+
+    def test_atomic_json_replaces_complete_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "settings.json"
+            atomic_write_json(path, {"ok": True})
+            self.assertEqual(json.loads(path.read_text()), {"ok": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
