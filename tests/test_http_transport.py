@@ -68,7 +68,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         event_id = await self.server.publish_event({
             "jsonrpc": "2.0", "method": "notifications/message",
             "params": {"level": "info", "data": "worker-ready"},
-        })
+        }, token="test-token")
         reader, writer, status, headers = await self.request(
             "GET", session=session, accept="text/event-stream", last_event_id=0
         )
@@ -103,7 +103,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             await self.server.publish_event({
                 "jsonrpc": "2.0", "method": "notifications/message",
                 "params": {"index": index},
-            })
+            }, token="test-token")
         reader, writer, status, _ = await self.request(
             "GET", session=session, accept="text/event-stream", last_event_id=0
         )
