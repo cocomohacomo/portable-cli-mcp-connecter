@@ -242,3 +242,153 @@ Capabilityレコード:
 ## 変更履歴
 
 - v0.2 (2026-12-21): 公式SDK/ACP/Headlessの調査を反映。Claude Agent SDKを第一経路、Antigravity ACPを第一経路、両者のHeadless CLIを補完経路とする方針、機能マトリクス、MCP API要件、Capability監査、セキュリティ、受け入れテストを追加。
+
+
+## 10. 高信頼・高耐障害アーキテクチャ v0.3
+
+### 10.1 設計目標と不変条件
+
+本システムは単一障害点を減らし、障害を局所化して安全に縮退・復旧できることを優先する。可用性を装うために実行結果や承認状態を推測してはならない。
+
+**不変条件**
+1. 認証情報・秘密情報をMCP応答、イベント、ログ、クラッシュレポートへ出力しない。
+2. 同一の要求IDを再送しても、非冪等なCLI操作を二重実行しない。
+3. 承認状態が不明・期限切れ・接続断の場合は許可ではなく拒否として扱う（fail closed）。
+4. 永続化が完了していない状態を「保存済み」と通知しない。
+5. CLI Adapterの障害を他AdapterやGateway全体へ波及させない。
+6. 機能・認証・権限の状態がunknownの場合は安全側に縮退し、利用可能と推測しない。
+7. USB上のデータ破損・容量不足・書込不能を検知した場合、破壊的な上書きを続行しない。
+
+### 10.2 論理アーキテクチャと障害境界
+
+以下のコンポーネントを論理的に分離し、可能な限り独立プロセスとして実行する。初期実装で同一プロセスに配置する場合も、IPC境界・責務・再起動単位を維持する。
+
+| コンポーネント | 責務 | 障害時の動作 |
+|---|---|---|
+| Supervisor | 起動順序、依存関係、再起動制御、停止 | 子プロセスを監視し、再起動上限後は隔離 |
+| MCP Gateway | 認証・認可、MCP接続、要求受付 | Adapter停止中は該当機能のみUnavailable |
+| Claude Adapter | Agent SDK/CLI接続 | 個別再起動。実行結果不明はUnknownとして保持 |
+| Antigravity Adapter | ACP/Headless接続 | 個別再起動。ACP切断をGateway障害にしない |
+| Session/Event Store | 実行状態・イベント・checkpoint | 読取専用縮退。書込不能時は新規実行を拒否 |
+| Credential Broker | OSキーチェーン/暗号化Vaultとの連携 | 認証失敗として閉じ、秘密情報を代替経路へ流さない |
+| Tunnel Manager | トンネル生成・監視・再接続 | ローカルMCPは維持し、外部公開のみ停止 |
+| Health/Diagnostics | readiness/liveness、診断、監査 | 診断不能を正常と判定しない |
+
+**起動順序**: USB/データ領域検査 → 設定検証 → Credential Broker → Store → Adapter能力検出 → Gateway readiness → Tunnel公開。TunnelはGatewayがreadyになるまで公開しない。
+
+### 10.3 永続化・クラッシュ整合性
+
+- 状態は `config/`、`state/`、`sessions/`、`events/`、`artifacts/`、`logs/`、`backups/` に分離する。実行バイナリと可変データを分ける。
+- SQLiteを状態台帳として採用する場合はWAL、外部キー、トランザクション、busy timeout、スキーマmigrationを使用し、USBファイルシステムと安全な取り外し要件を検証する。イベント本文・巨大成果物はDBへ無制限に格納せず、サイズ制限付きファイル領域に分離する。
+- 書き込みは一時ファイル→flush/fsync相当→atomic replaceの順で行い、バックアップ世代を保持する。原子的renameやfsyncの保証はOS/ファイルシステム別に検証する。
+- 重要状態の更新はトランザクションで行う。`run_id`、`request_id`、状態遷移、イベントsequenceを同一整合性境界で管理する。
+- 起動時にDB integrity check、schema version、manifest/checksum、未完了transaction、孤児artifact、容量・書込権限を検査する。
+- migration前にバックアップを取得し、失敗時は旧世代へ戻す。新旧スキーマの混在状態で起動を続行しない。
+- バックアップは世代管理し、復元テストを自動化する。バックアップ対象から認証秘密情報を除外するか、別の暗号化鍵で保護する。
+- ログ・イベント・成果物は保持期限と最大容量を設定し、容量逼迫時は古い診断情報から整理する。実行中セッションや未取得成果物を無断削除しない。
+
+### 10.4 実行状態機械・Exactly-onceの扱い
+
+外部CLIに対する厳密なexactly-once実行は保証できない。代わりに、Gateway側の重複受付防止と実行結果の不確実性を明示する。
+
+状態: `accepted` → `persisted` → `starting` → `running` → `awaiting_approval` / `cancelling` → `succeeded` / `failed` / `cancelled` / `unknown`.
+
+- クライアント要求には一意な `request_id` を要求し、DBのunique制約で重複受付を防ぐ。
+- CLI起動前にrunレコードを永続化する。起動直後にPID/process identity、provider session ID、開始時刻を記録する。
+- Gateway再起動時、実行中だったrunを無条件に再実行しない。プロセスとprovider sessionを照合できる場合のみ復帰し、照合不能なら `unknown` とする。
+- `unknown` はユーザーが状態確認・手動再試行を選ぶまで自動再実行しない。
+- 終了イベントはsequenceとevent_idで重複排除する。terminal状態は一度だけ確定し、後続の矛盾イベントを監査ログへ送る。
+- キャンセルは協調的停止→猶予時間→プロセスグループ停止の段階で行う。強制終了した場合は成果物・セッション状態を再検査する。
+
+### 10.5 IPC・ストリーミング・負荷制御
+
+- Adapterごとに独立した入力/出力キューを持ち、キュー長・イベントサイズ・同時実行数に上限を設ける。
+- Adapter stdoutはプロトコル専用とし、診断ログはstderrへ分離する。stdoutの非JSON混入・不正フレームを検知したら当該Adapterを隔離する。
+- ストリームはbounded queueとbackpressureを使用し、遅いMCPクライアントがメモリを枯渇させない。
+- イベントを永続化してからクライアントへ配信する。再接続時は最後に確認したsequence以降を再送し、クライアント側でもevent_idを重複排除できるようにする。
+- heartbeat、read timeout、write timeout、最大実行時間、最大出力サイズ、最大イベント数を設定可能にする。
+- リトライは接続確立など冪等操作に限定し、プロンプト送信・ファイル編集等の非冪等操作を自動再送しない。
+- Providerごとのcircuit breakerを設け、連続失敗時はcooldown後にhalf-openで復帰確認する。
+
+### 10.6 認証・USBポータビリティ
+
+**標準モード: Host-bound credentials**
+- CLIバイナリ、設定、セッションデータはUSBに配置できるが、OSキーチェーンに格納される認証情報はホストPCに残す。
+- 同じPCでは既存ログインを再利用できる。別PCでは公式ログインフローによる再認証を要求する。
+- AntigravityのOSネイティブkeyringをUSBへコピー・抽出・移植しない。
+- Claude Codeの `CLAUDE_CONFIG_DIR` は設定・履歴等の配置に使用できるが、認証情報の保存先と保護方式はOS・認証方式・CLIバージョンごとに適合確認する。環境変数だけで全OSの認証移植性を保証しない。
+
+**任意モード: Encrypted USB Vault**
+- Vaultは明示的に有効化した場合のみ使用する。強力なKDF（Argon2id等）と認証付き暗号（AES-256-GCMまたはChaCha20-Poly1305等）を用い、salt/nonce/version/KDF parametersをヘッダーに保持する。
+- マスター秘密情報を設定ファイル・コマンドライン引数・環境変数・ログへ保存しない。ローカルUIから入力し、可能な限り短時間だけメモリ上に保持する。
+- Vaultは公式にサポートされるcredential provider経由で利用できる資格情報だけを対象とする。OS keyringの内部データを抜き出して格納する方式は禁止。
+- CLIが独自にOS keyringを必須とする場合、Vaultからの自動注入を行わずHost-boundモードへフォールバックする。
+- USB取り外し時はVaultをロックし、プロセス停止後に秘密情報バッファを可能な範囲で消去する。OS/ランタイムによるメモリ複製を完全消去できるとは保証しない。
+- Vault破損・パスワード誤り・KDF不一致時はfail closed。回復用バックアップは別媒体に暗号化して保管する。
+
+### 10.7 USB取り外し・電源断・スリープ
+
+- USBのmount identity/volume identityを起動時に記録し、実行中にパスが別ボリュームへ差し替わっていないか検査する。
+- 取り外し検知またはI/Oエラー時は新規要求を停止し、Tunnel公開を停止、CLIへ協調キャンセルを送信、可能な範囲で状態をflushする。
+- 書込エラーが発生したら新規実行を拒否し、読み取り専用診断モードへ移行する。
+- OSが安全な取り外し通知を提供しない場合に備え、ユーザー操作による「安全に取り外す」手順を用意する。強制抜去後のデータ完全性は保証しない。
+- スリープ復帰後はTunnel・CLI process・USB mount・credential状態を再検証する。期限切れ・切断状態をreadyへ戻さない。
+- 強制終了や電源断の後はrecovery modeで起動し、整合性検査が終わるまで外部MCP公開を行わない。
+
+### 10.8 Tunnelと外部公開の安全性
+
+- TunnelはGatewayのreadiness成功後にのみ開始し、Gateway停止・認証初期化失敗・異常検知時は即時停止する。
+- Tunnel URLの変更を前提とし、URLは秘密情報として扱うが認証の代替にしない。
+- TLSの外側にMCP認証を設け、トークンは十分なエントロピー、期限、失効、scope、ローテーションを持たせる。
+- 初期セットアップ時はローカルでの明示的ペアリングを必須にし、既定で外部からの任意登録を禁止する。
+- 送信元制限、レート制限、同時接続数、リクエストサイズ制限を適用する。
+- Tunnel切断中もローカル処理を安全に継続できるが、再接続時に認証・権限・run状態を再検証する。
+
+### 10.9 監視・診断・復旧
+
+- Liveness（プロセス生存）とReadiness（要求処理可能）を分ける。Adapterごと、Store、Credential Broker、Tunnelごとに状態を表示する。
+- 診断レポートにはOS、USB filesystem、アプリ/CLI/SDKバージョン、Capability、終了コード、相関IDを含める。秘密情報・プロンプト本文・個人ファイル内容は既定で含めない。
+- 再起動ポリシーは指数バックオフ＋jitter、最大試行回数、連続失敗時の隔離を採用する。クラッシュループを防ぐ。
+- ヘルス状態は `healthy` / `degraded` / `unavailable` / `recovering` を区別し、UIとMCP statusで同じ状態を示す。
+- 自動修復は非破壊操作に限定する。データ削除、セッション初期化、認証ログアウト、CLI更新はユーザー承認なしに行わない。
+
+### 10.10 信頼性テスト・Fault Injection
+
+以下をCIのユニット/統合テストと、実機・複数OSの適合試験に分けて実施する。
+
+| 故障注入 | 期待結果 |
+|---|---|
+| Gateway強制終了 | 再起動後にrunを照合し、二重実行せずunknownを適切に表示 |
+| Adapter異常終了 | 対象providerのみUnavailable。他providerは継続 |
+| stdoutへの不正データ混入 | Adapter隔離、stderr診断、秘密情報漏えいなし |
+| DB/ファイル書込途中の電源断 | 起動時整合性検査、旧世代復旧、破損状態で外部公開しない |
+| ディスク容量不足 | 新規実行拒否、既存データ保護、明確な診断 |
+| USB突然抜去 | 新規要求停止、外部Tunnel停止、未確定runをunknownとして保持 |
+| Tunnel切断・URL変更 | ローカルGateway維持、再接続後に認証再検証 |
+| クライアント切断・再接続 | sequence再送、event_id重複排除 |
+| 大量イベント・遅い受信者 | bounded memory、backpressure、他runへの影響抑制 |
+| 認証期限切れ・失効 | fail closed、秘密情報や古いtokenを再利用しない |
+| 承認応答の遅延・重複 | 期限切れ拒否、承認を二重適用しない |
+| CLIバージョン変更 | Capability再監査、未知機能は無効のまま |
+
+**リリースゲート**
+- 各障害境界のfault injectionが合格していること。
+- 再起動・再接続で非冪等処理が自動二重実行されないこと。
+- 認証情報がログ・イベント・MCP出力に漏れないこと。
+- DB整合性検査・バックアップ復元テストが合格していること。
+- USBの安全な取り外しと突然抜去の両方を区別して試験していること。
+- OSごとのkeyring、filesystem、atomic replace、process terminationの差を適合表に記録すること。
+- 未検証のOS/CLIバージョンではサポート済みと表示しないこと。
+
+## 11. 次段階の実装順序
+
+1. Portable Runtime/Supervisorと状態機械の骨格。
+2. SQLite状態台帳、atomic file store、migration/backup/recovery。
+3. Credential Broker（Host-boundを先行、Vaultは独立した任意機能）。
+4. Adapterごとのプロセス分離、IPC、bounded queue、circuit breaker。
+5. MCP Gatewayのrequest_id重複防止、run/event再取得。
+6. Tunnel Managerのreadiness連動と安全停止。
+7. Fault Injectionテストと複数OS適合試験。
+8. CLI機能同等性監査と全機能Parityテスト。
+
+- v0.3 (2026-12-21): 障害分離、永続化整合性、実行状態機械、認証ポータビリティ、USB取り外し、Tunnel安全性、監視/復旧、Fault Injectionを追加。
