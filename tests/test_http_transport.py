@@ -253,6 +253,42 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+    async def test_2026_sse_disconnect_requests_provider_cancellation(self):
+        body = {
+            "jsonrpc": "2.0", "id": "modern-cancel", "method": "tools/call",
+            "params": {
+                "name": "demo__session__send",
+                "arguments": {"request_id": "cancel-http", "arguments": {}},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "progressToken": "modern-cancel-progress",
+                },
+            },
+        }
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+            "Mcp-Name: demo__session__send\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: keep-alive\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        self.assertIn(b"text/event-stream", head)
+        await asyncio.wait_for(self.server.gateway.started.wait(), 3)
+        writer.close()
+        await writer.wait_closed()
+        for _ in range(30):
+            if self.server.gateway.cancelled:
+                break
+            await asyncio.sleep(0.1)
+        self.assertTrue(self.server.gateway.cancelled, "disconnect did not request provider cancellation")
+
     async def test_get_sse_replays_events_after_last_event_id(self):
         session = await self.initialize()
         event_id = await self.server.publish_event({
