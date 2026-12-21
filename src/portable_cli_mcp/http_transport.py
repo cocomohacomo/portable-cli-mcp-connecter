@@ -310,9 +310,14 @@ class MCPStreamableHTTPServer:
                 "error": {"code": -32600, "message": "params._meta must be an object"}})
             return
         protocol_version = meta.get("io.modelcontextprotocol/protocolVersion")
-        if headers.get("mcp-protocol-version") != "2026-07-28" or protocol_version != "2026-07-28":
+        if headers.get("mcp-protocol-version") != protocol_version:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32020, "message": "HeaderMismatch: protocol version"}})
+            return
+        if protocol_version != "2026-07-28":
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32022, "message": "Unsupported protocol version",
+                          "data": {"supported": ["2026-07-28"], "requested": protocol_version}}})
             return
         if headers.get("mcp-method") != method_name:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
@@ -356,9 +361,15 @@ class MCPStreamableHTTPServer:
 
         client_capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
         client_info = meta.get("io.modelcontextprotocol/clientInfo")
-        if not isinstance(client_info, dict):
+        if (
+            not isinstance(client_info, dict)
+            or not isinstance(client_info.get("name"), str)
+            or not client_info.get("name")
+            or not isinstance(client_info.get("version"), str)
+            or not client_info.get("version")
+        ):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32602, "message": "clientInfo is required and must be an object"}})
+                "error": {"code": -32602, "message": "clientInfo requires non-empty name and version strings"}})
             return
         if not isinstance(client_capabilities, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
@@ -391,6 +402,20 @@ class MCPStreamableHTTPServer:
             if not isinstance(requested, dict):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "subscriptions/listen requires notifications object"}})
+                return
+            for key in ("toolsListChanged", "promptsListChanged", "resourcesListChanged"):
+                if key in requested and not isinstance(requested[key], bool):
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                        "error": {"code": -32602, "message": f"notifications.{key} must be a boolean"}})
+                    return
+            resource_subscriptions = requested.get("resourceSubscriptions", [])
+            if (
+                not isinstance(resource_subscriptions, list)
+                or len(resource_subscriptions) > 1000
+                or any(not isinstance(uri, str) or not urlsplit(uri).scheme for uri in resource_subscriptions)
+            ):
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "resourceSubscriptions must be a list of absolute URIs"}})
                 return
             # This gateway does not currently emit list-change or resource-change
             # notifications, so acknowledge an empty supported subset.
@@ -480,16 +505,24 @@ class MCPStreamableHTTPServer:
                     "error": {"code": -32602, "message": "invalid portable-cli-mcp metadata"}})
                 return
             progress_token = meta.get("progressToken")
+            log_level = meta.get("io.modelcontextprotocol/logLevel")
+            valid_log_levels = {"debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"}
+            if log_level is not None and log_level not in valid_log_levels:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32602, "message": "invalid logLevel"}})
+                return
             if progress_token is not None and (
                 isinstance(progress_token, bool) or not isinstance(progress_token, (str, int))
             ):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "invalid progressToken"}})
                 return
-            use_sse = progress_token is not None or extension.get("stream", False)
+            use_sse = progress_token is not None or extension.get("stream", False) or log_level is not None
             notifications: asyncio.Queue = asyncio.Queue(maxsize=64)
 
             async def publish(notification: dict[str, Any]) -> None:
+                if notification.get("method") == "notifications/message" and log_level is None:
+                    return
                 await notifications.put(notification)
 
             task = asyncio.create_task(self.gateway.call_tool(
@@ -755,7 +788,10 @@ class MCPStreamableHTTPServer:
             )
             if (
                 headers.get("mcp-protocol-version") == "2026-07-28"
-                or body_protocol_version == "2026-07-28"
+                or (
+                    isinstance(body_protocol_version, str)
+                    and body_protocol_version.startswith("2026-")
+                )
             ):
                 if method != "POST":
                     await self._response(writer, 405, {"error": "2026-07-28 Streamable HTTP requires POST"}, {"Allow": "POST"})
