@@ -55,8 +55,9 @@ class Runtime:
             }
             for item in self.supervisor.statuses
         ]
-        unavailable = any(item["state"] == "unavailable" for item in children)
-        ready = integrity == ["ok"] and not unavailable
+        # Configured adapters are ready only while their supervised processes are alive.
+        adapters_ready = all(item["state"] == "running" for item in children)
+        ready = integrity == ["ok"] and adapters_ready
         return {
             "state": "healthy" if ready else "degraded",
             "ready": ready,
