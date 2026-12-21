@@ -74,9 +74,9 @@ and exits without Guardian having to kill it.
 The transport now has two deliberately separated profiles:
 
 - 2026-07-28: stateless POST-only routing, no protocol session ID, no GET/DELETE event channel, mandatory `MCP-Protocol-Version` and `Mcp-Method` header/body matching, `Mcp-Name` validation for tools/call, and request-scoped SSE for progress/native stream events.
-- 2025-03-26 through 2025-11-25 compatibility: legacy initialize/session lifecycle, GET SSE, Last-Event-ID replay, DELETE session, and correlated notifications/cancelled.
+- 2025-03-26, 2025-06-18, and 2025-11-25 compatibility: legacy initialize/session lifecycle, GET SSE, Last-Event-ID replay, DELETE session, and correlated notifications/cancelled. Protocol version is bound to each session; later legacy versions require the version header on subsequent requests.
 
-The modern profile is a compatibility implementation, not yet a conformance claim. Remaining work includes complete standard-header encoding/validation, unsupported-version negotiation, full schema/JSON-RPC error mapping, conformance fixtures, and deterministic disconnect cancellation tests. Modern profile support must not be inferred from legacy replay tests.
+The modern profile is a compatibility implementation, not yet a conformance claim. It currently validates required standard headers and request/body agreement for protocol version, method, and tool name; implements ping, tools/list, tools/call, request-scoped SSE, and disconnect-triggered provider cancellation. Remaining work includes Base64 sentinel decoding and parameter-header validation, complete protocol negotiation/error schema coverage, full JSON-RPC edge cases, conformance fixtures, and deterministic disconnect cancellation tests. Modern profile support must not be inferred from legacy replay tests.
 
 ## Residual work register
 
