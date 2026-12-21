@@ -49,7 +49,7 @@ and exits without Guardian having to kill it.
 - GET opens an authenticated SSE stream bound to the exact MCP session and bearer token.
 - Each MCP session has an independent monotonically increasing event ID and 512-event replay window; another session cannot observe or evict its event history.
 - `Last-Event-ID` resumes within that session; stale cursors receive HTTP 409 and future cursors HTTP 400.
-- MCP `tools/call` with `_meta.progressToken` uses the provider's native adapter stream, persists events through SessionEventBridge, and publishes `notifications/message` plus `notifications/progress` to that session's GET stream.
+- MCP `tools/call` with `_meta.progressToken` publishes terminal/progress notifications while preserving the standard invoke/result behavior. Explicit `_meta.portable-cli-mcp.stream: true` opts into the provider's native adapter stream, persists events through SessionEventBridge, and publishes `notifications/message` plus `notifications/progress` to that session's GET stream.
 - A terminal run-state notification is published after stream completion. Historical duplicate runs are not re-published.
 - SSE delivery failures do not interrupt an otherwise-running provider operation. Token revocation or MCP session deletion terminates an open SSE stream.
 - Current limitation: disconnecting the GET observer does not yet cancel the POST/provider operation. The durable bridge marks cancellation/uncertain outcomes UNKNOWN when its own stream is cancelled, but HTTP disconnect propagation and official MCP conformance tests remain open.
