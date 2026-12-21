@@ -43,6 +43,14 @@ process-tree cleanup remains best-effort pending Job Objects. A regression test
 forces 2 MB of post-readiness stdout and verifies that the worker receives EOF
 and exits without Guardian having to kill it.
 
+## Provider session lifecycle and MCP stream correction (implementation added; CI validation pending)
+
+- Fixed an unreachable native-stream branch in `MCPGatewayService.call_tool`: provider streaming now executes only when the explicit stream extension is enabled and a progress token is present. Normal calls remain on invoke/result.
+- Claude Agent SDK now exposes its public session helpers through adapter operations: list, metadata, transcript messages, fork, delete, rename, tag, subagent list, and subagent transcript. Synchronous SDK helpers run via `asyncio.to_thread`; arguments are validated and session data is returned through the durable adapter result.
+- Antigravity ACP now retains negotiated `agentCapabilities`. Session list, load, fork, resume, and close are guarded by the corresponding advertised capability; unsupported methods fail closed rather than being guessed.
+- ACP server-to-client JSON-RPC requests are handled separately from notifications and are no longer incorrectly inserted into the session update queue.
+- Added fake SDK tests for Claude session list/fork/metadata/messages/delete and ACP fake-server tests for negotiated list/resume/close/fork behavior.
+
 ## MCP Streamable HTTP SSE and provider event integration (implementation added; CI validation pending)
 
 - POST negotiates JSON or a single-message SSE response through `Accept`.
@@ -67,8 +75,8 @@ and exits without Guardian having to kill it.
 | P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and HTTP disconnect/cancellation fault injection | official protocol conformance suite + disconnect fault injection |
 | P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
 | P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
-| P1 | Claude | Complete SDK session lifecycle, permissions, hooks, tools, MCP controls | SDK fake + authenticated live CLI tests |
-| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping | ACP conformance fixture tests |
+| P1 | Claude | Complete SDK permission callbacks, hooks, tools, MCP controls, and full session-store/subagent coverage | SDK fake + authenticated live CLI tests |
+| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods and test cancellation outcomes | ACP conformance fixture tests |
 | P1 | Security | Bind ApprovalBroker to all provider permission requests and audit decisions | allow/deny/expiry/race tests |
 | P1 | Security | Credential vault, rotation, revocation, backup and recovery | threat-model and recovery tests |
 | P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
@@ -105,13 +113,12 @@ and exits without Guardian having to kill it.
 
 ### Batch C: Runtime and provider parity
 
-1. Load adapters only from validated provider configuration.
-2. Perform native handshake and behavior probes.
-3. Publish only individually verified capabilities as AVAILABLE.
-4. Preserve provider-specific sessions, permission requests, hooks, tools,
-   terminal, filesystem, diffs, and elicitation semantics.
-5. Maintain a per-provider parity matrix with explicit unsupported/TUI-only
-   entries.
+1. [done] Load adapters only from validated provider configuration.
+2. [partial] Perform native handshake and behavior probes.
+3. [done] Publish only individually verified capabilities as AVAILABLE.
+4. [partial] Claude public SDK session listing, metadata, transcript, fork, delete, rename, tag, and subagent helpers are now exposed; finish permissions, hooks, tools, and MCP controls.
+5. [partial] Antigravity ACP session list/load/fork/resume/close are capability-gated; finish filesystem, terminal, elicitation, and complete permission/cancellation mapping.
+6. Maintain a per-provider parity matrix with explicit unsupported/TUI-only entries.
 
 ### Batch D: release hardening
 
@@ -144,7 +151,7 @@ Supervisor tests cover stdin startup handoff, readiness forwarding, clean
 shutdown, and high-volume worker stdout draining. HTTP tests cover SSE response
 negotiation, per-session replay isolation, progress notification forwarding, and
 replay-window expiry. Bridge tests verify worker IPC failure becomes UNKNOWN;
-gateway tests verify provider stream notifications and terminal state publication. Runtime/provider live-start tests still require installed Claude SDK
+gateway tests verify provider stream notifications and terminal state publication. Native-provider fake tests cover Claude session helpers and negotiated Antigravity session lifecycle methods. Runtime/provider live-start tests still require installed Claude SDK
 or an authenticated Antigravity CLI. Current branch CI must complete before this
 batch is marked validated. Do not merge this branch until all required CI jobs pass.
 and the remaining integration boundaries are accurately represented in docs.
