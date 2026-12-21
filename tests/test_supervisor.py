@@ -152,7 +152,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 creationflags=(
-                    subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_SUSPENDED
+                    subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004
                 ),
             )
             job = None
