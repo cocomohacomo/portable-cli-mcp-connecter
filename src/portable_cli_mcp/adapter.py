@@ -6,6 +6,7 @@ strings.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -120,33 +121,38 @@ class AdapterHost:
 
         self.capabilities = CapabilityRegistry()
         self._adapters: dict[str, NativeAdapter] = {}
+        self._lifecycle_lock = asyncio.Lock()
+        self._closed = False
 
     async def start_adapter(self, adapter: NativeAdapter) -> ProviderCapabilities:
-        provider_id = adapter.provider_id
-        if provider_id in self._adapters:
-            raise AdapterError(f"Adapter already registered: {provider_id}")
-        detected = await adapter.detect_capabilities()
-        if detected.provider_id != provider_id:
-            raise AdapterError("Adapter provider_id does not match detected capability manifest")
-        await adapter.start()
-        try:
-            self.capabilities.register(detected)
-            self._adapters[provider_id] = adapter
-        except BaseException:
-            await adapter.close()
-            raise
-        return detected
+        async with self._lifecycle_lock:
+            if self._closed:
+                raise AdapterUnavailable("AdapterHost is closed")
+            provider_id = adapter.provider_id
+            if provider_id in self._adapters:
+                raise AdapterError(f"Adapter already registered: {provider_id}")
+            detected = await adapter.detect_capabilities()
+            if detected.provider_id != provider_id:
+                raise AdapterError("Adapter provider_id does not match detected capability manifest")
+            try:
+                await adapter.start()
+                self.capabilities.register(detected)
+                self._adapters[provider_id] = adapter
+            except BaseException:
+                try:
+                    await adapter.close()
+                except BaseException:
+                    pass
+                raise
+            return detected
 
     async def invoke(self, provider_id: str, request: AdapterRequest) -> AdapterResult:
-        from .capabilities import CapabilityUnavailable
-
+        if self._closed:
+            raise AdapterUnavailable("AdapterHost is closed")
         adapter = self._adapters.get(provider_id)
         if adapter is None:
             raise AdapterUnavailable(provider_id)
-        try:
-            self.capabilities.resolve(provider_id, request.operation, require_available=True)
-        except CapabilityUnavailable:
-            raise
+        self.capabilities.resolve(provider_id, request.operation, require_available=True)
         health = await adapter.health()
         if not health.ready:
             raise AdapterUnavailable(f"{provider_id} is not ready")
@@ -156,8 +162,8 @@ class AdapterHost:
         return result
 
     async def stream(self, provider_id: str, request: AdapterRequest):
-        from .capabilities import CapabilityUnavailable
-
+        if self._closed:
+            raise AdapterUnavailable("AdapterHost is closed")
         adapter = self._adapters.get(provider_id)
         if adapter is None:
             raise AdapterUnavailable(provider_id)
@@ -187,14 +193,18 @@ class AdapterHost:
         return result
 
     async def close(self) -> None:
-        errors: list[BaseException] = []
-        for provider_id, adapter in reversed(tuple(self._adapters.items())):
-            try:
-                await adapter.close()
-            except BaseException as exc:
-                errors.append(exc)
-            finally:
-                self._adapters.pop(provider_id, None)
-                self.capabilities.unregister(provider_id)
-        if errors:
-            raise AdapterError(f"{len(errors)} adapter(s) failed to close") from errors[0]
+        async with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            errors: list[BaseException] = []
+            for provider_id, adapter in reversed(tuple(self._adapters.items())):
+                try:
+                    await adapter.close()
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    self._adapters.pop(provider_id, None)
+                    self.capabilities.unregister(provider_id)
+            if errors:
+                raise AdapterError(f"{len(errors)} adapter(s) failed to close") from errors[0]
