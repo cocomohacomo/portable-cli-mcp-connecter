@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, AdapterRequest, AdapterResult
+from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, AdapterRequest, AdapterResult, AdapterUnavailable
 from portable_cli_mcp.bridge import SessionEventBridge
 from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.store import StateStore
@@ -199,7 +199,7 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled["state"], "cancelled")
         release.set()
         await first
-        with self.assertRaises(Exception):
+        with self.assertRaises(AdapterUnavailable):
             await queued
         self.assertEqual(adapter.started_requests, ["req-first"])
         self.assertEqual(self.store.get_run(self._run_id("req-queued"))["state"], "cancelled")
