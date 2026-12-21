@@ -73,6 +73,53 @@ class NativeAdapterTests(unittest.TestCase):
             self.assertTrue(all(c.status is CapabilityStatus.UNKNOWN for c in manifest.capabilities))
         asyncio.run(run())
 
+
+    def test_antigravity_session_capabilities_are_negotiated(self):
+        async def run():
+            script = (
+                "import sys,json\\n"
+                "for line in sys.stdin:\\n"
+                " m=json.loads(line); method=m.get('method'); result={}\\n"
+                " if method=='initialize': result={'agentInfo':{'name':'fake-agy','version':'1'},"
+                "'agentCapabilities':{'loadSession':True,'sessionCapabilities':"
+                "{'list':{},'resume':{},'close':{},'fork':{}}}}\\n"
+                " elif method=='session/list': result={'sessions':[{'sessionId':'s1'}]}\\n"
+                " elif method=='session/resume': result={'resumed':True}\\n"
+                " elif method=='session/close': result={}\\n"
+                " elif method=='session/fork': result={'sessionId':'s2'}\\n"
+                " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\\n"
+            )
+            adapter = AntigravityACPAdapter(
+                command=sys.executable, args=("-u", "-c", script),
+                workspace="/tmp/workspace", request_timeout=2,
+            )
+            await adapter.start()
+            try:
+                listed = await adapter.invoke(AdapterRequest("list", "session.list", {}))
+                self.assertEqual(listed.payload["sessions"][0]["sessionId"], "s1")
+                resumed = await adapter.invoke(AdapterRequest(
+                    "resume", "session.resume", {"session_id": "s1"}
+                ))
+                self.assertEqual(resumed.provider_session_id, "s1")
+                closed = await adapter.invoke(AdapterRequest(
+                    "close", "session.close", {"session_id": "s1"}
+                ))
+                self.assertEqual(closed.status, "completed")
+                forked = await adapter.invoke(AdapterRequest(
+                    "fork", "session.fork", {"session_id": "s1"}
+                ))
+                self.assertEqual(forked.provider_session_id, "s2")
+            finally:
+                await adapter.close()
+
+            unsupported = AntigravityACPAdapter()
+            unsupported._started = True
+            unsupported._agent_capabilities = {}
+            unsupported.client = ACPStdioClient()
+            with self.assertRaises(Exception):
+                await unsupported.invoke(AdapterRequest("list-no", "session.list", {}))
+        asyncio.run(run())
+
     def test_acp_stdio_request_correlation_and_shutdown(self):
         async def run():
             script = (
