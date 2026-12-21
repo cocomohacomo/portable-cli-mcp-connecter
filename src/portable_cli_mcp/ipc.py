@@ -124,7 +124,7 @@ class AuthenticatedIPCServer:
                         # Never return exception text: provider errors may contain secrets.
                         response = {
                             "jsonrpc": "2.0", "id": request_id,
-                            "error": {"code": "IPC_REQUEST_FAILED", "message": str(exc) if isinstance(exc, IPCError) else type(exc).__name__},
+                            "error": {"code": "IPC_REQUEST_FAILED", "message": type(exc).__name__ if handler_failed else (str(exc) if isinstance(exc, IPCError) else type(exc).__name__)},
                         }
                     writer.write(_encode_frame(response, self.max_message_bytes))
                     await writer.drain()
