@@ -1,7 +1,8 @@
-"""Runtime lifecycle orchestration for the portable process boundary."""
-
+"""Runtime lifecycle orchestration for isolated provider workers."""
 from __future__ import annotations
 
+import secrets
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from .capabilities import CapabilityRegistry
 from .adapter import AdapterHost
 from .bridge import SessionEventBridge
 from .security import TokenBroker, ApprovalBroker
+from .worker_protocol import WorkerIdentity
+from .worker_rpc import AdapterWorkerRPCProxy
 
 
 class Runtime:
@@ -32,10 +35,30 @@ class Runtime:
         self.bridge = SessionEventBridge(self.store, self.adapter_host)
         self.token_broker = TokenBroker(self.data_dir / "security.sqlite3")
         self.approval_broker = ApprovalBroker(self.data_dir / "security.sqlite3")
+
         specs = [
             ChildSpec(name=name, argv=tuple(argv), cwd=self.root)
             for name, argv in self.config.adapters.items()
         ]
+        self._worker_secrets: dict[str, str] = {}
+        self._worker_names: dict[str, str] = {}
+        for provider_id, worker_config in self.config.workers.items():
+            secret = secrets.token_urlsafe(48)
+            self._worker_secrets[provider_id] = secret
+            name = f"worker-{provider_id}"
+            self._worker_names[provider_id] = name
+            specs.append(ChildSpec(
+                name=name,
+                argv=(sys.executable, "-m", "portable_cli_mcp.worker_entry"),
+                cwd=self.root,
+                max_restarts=0,
+                startup_timeout_seconds=45.0,
+                startup_payload={
+                    "provider_id": provider_id,
+                    "options": dict(worker_config.get("options", {})),
+                    "ipc_secret": secret,
+                },
+            ))
         self.supervisor = Supervisor(
             specs, shutdown_grace_seconds=self.config.shutdown_grace_seconds
         )
@@ -49,10 +72,20 @@ class Runtime:
             integrity = self.store.integrity_check()
             if integrity != ["ok"]:
                 raise RuntimeError(f"State store integrity check failed: {integrity}")
-            # A previous process may have been killed without recording its outcome.
-            # Never restart a non-idempotent provider operation automatically.
             self.recovered_runs = self.store.mark_interrupted_unknown()
             await self.supervisor.start()
+            statuses = {item.name: item for item in self.supervisor.statuses}
+            for provider_id, name in self._worker_names.items():
+                status = statuses.get(name)
+                worker = status.worker if status is not None and status.state == "running" else None
+                if not isinstance(worker, dict):
+                    continue
+                identity = WorkerIdentity.from_dict(worker["identity"])
+                proxy = AdapterWorkerRPCProxy(
+                    provider_id, "127.0.0.1", int(worker["port"]),
+                    self._worker_secrets[provider_id], expected_identity=identity,
+                )
+                await self.adapter_host.start_adapter(proxy)
             self._started = True
         except BaseException:
             try:
@@ -100,10 +133,10 @@ class Runtime:
                 "restart_count": item.restart_count,
                 "last_exit_code": item.last_exit_code,
                 "last_error": item.last_error,
+                "worker_connected": item.worker is not None,
             }
             for item in self.supervisor.statuses
         ]
-        # Configured adapters are ready only while their supervised processes are alive.
         adapters_ready = all(item["state"] == "running" for item in children)
         ready = integrity == ["ok"] and adapters_ready
         capability_summary = {
