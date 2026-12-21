@@ -104,6 +104,23 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(latest["snapshot"]["provider_version"], "2.1")
         self.assertEqual(len(self.store.list_capability_history("claude")), 2)
 
+
+    def test_schema_v1_database_is_upgraded_to_v2(self):
+        import sqlite3
+
+        legacy_path = Path(self.tmp.name) / "legacy.sqlite3"
+        with sqlite3.connect(legacy_path) as db:
+            db.execute("CREATE TABLE schema_meta (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL)")
+            db.execute("INSERT INTO schema_meta(singleton, version) VALUES(1, 1)")
+        upgraded = StateStore(legacy_path)
+        with upgraded._connection() as db:
+            version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
+            table = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='capability_manifests'"
+            ).fetchone()
+        self.assertEqual(version, 2)
+        self.assertIsNotNone(table)
+
     def test_integrity_and_backup(self):
         run, _ = self.store.create_run("req-5", "claude", {})
         self.assertEqual(self.store.integrity_check(), ["ok"])
