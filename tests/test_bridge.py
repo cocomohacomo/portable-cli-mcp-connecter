@@ -78,9 +78,14 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         events = [event async for event in self.bridge.stream("fake", request)]
         run = self.store.get_run(self._run_id("req-stream"))
         self.assertEqual(run["state"], "succeeded")
-        self.assertEqual([event["sequence"] for event in events], [2, 3])
+        durable = self.store.get_events(run["run_id"])
+        streamed = [event for event in durable
+                    if event["event_type"] in ("message.delta", "message.completed")]
+        self.assertEqual([event["sequence"] for event in events],
+                         [event["sequence"] for event in streamed])
         self.assertEqual([event["event_type"] for event in events],
                          ["message.delta", "message.completed"])
+        self.assertLess(events[0]["sequence"], events[1]["sequence"])
 
     async def test_capability_manifest_is_persisted_on_adapter_start(self):
         latest = self.store.get_capability_manifest("fake")
