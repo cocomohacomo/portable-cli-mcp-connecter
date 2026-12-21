@@ -41,8 +41,8 @@ class MCPStreamableHTTPServer:
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
-        self._events: deque[tuple[int, str, str, dict[str, Any]]] = deque(maxlen=512)
-        self._event_id = 0
+        self._events: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
+        self._session_event_ids: dict[str, int] = {}
         self._event_condition = asyncio.Condition()
         self._sse_writers: set[asyncio.StreamWriter] = set()
 
@@ -63,6 +63,8 @@ class MCPStreamableHTTPServer:
         async with self._event_condition:
             self._event_condition.notify_all()
         self._sessions.clear()
+        self._events.clear()
+        self._session_event_ids.clear()
         for writer in tuple(self._sse_writers):
             writer.close()
         self._sse_writers.clear()
@@ -80,9 +82,10 @@ class MCPStreamableHTTPServer:
             raise ValueError("SSE event exceeds configured size limit")
         token_digest = hashlib.sha256(token.encode()).hexdigest()
         async with self._event_condition:
-            self._event_id += 1
-            event_id = self._event_id
-            self._events.append((event_id, token_digest, session_id, dict(message)))
+            event_id = self._session_event_ids.get(session_id, 0) + 1
+            self._session_event_ids[session_id] = event_id
+            events = self._events.setdefault(session_id, deque(maxlen=512))
+            events.append((event_id, dict(message)))
             self._event_condition.notify_all()
             return event_id
 
@@ -108,39 +111,27 @@ class MCPStreamableHTTPServer:
             await writer.drain()
             while not writer.is_closing():
                 async with self._event_condition:
-                    visible = [
-                        event_id for event_id, audience, audience_session, _ in self._events
-                        if audience == token_digest and audience_session == session_id
-                    ]
-                    if visible and cursor < visible[0] - 1:
+                    events = self._events.get(session_id, ())
+                    if events and cursor < events[0][0] - 1:
                         writer.write(b'event: reset\ndata: {"reason":"replay_window_expired"}\n\n')
                         await writer.drain()
                         return
-                    pending = [
-                        (event_id, message)
-                        for event_id, audience, audience_session, message in self._events
-                        if audience == token_digest and audience_session == session_id and event_id > cursor
-                    ]
+                    pending = [(event_id, message) for event_id, message in events if event_id > cursor]
                     if not pending:
                         try:
                             await asyncio.wait_for(self._event_condition.wait(), 15.0)
                         except TimeoutError:
                             pending = []
                         else:
-                            pending = [
-                                (event_id, message)
-                                for event_id, audience, audience_session, message in self._events
-                                if audience == token_digest and audience_session == session_id and event_id > cursor
-                            ]
+                            events = self._events.get(session_id, ())
+                            pending = [(event_id, message) for event_id, message in events if event_id > cursor]
                 if not pending:
                     writer.write(b": keep-alive\n\n")
                     await writer.drain()
                     continue
                 for event_id, message in pending:
                     data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
-                    writer.write(
-                        f"id: {event_id}\nevent: message\ndata: {data}\n\n".encode("utf-8")
-                    )
+                    writer.write(f"id: {event_id}\nevent: message\ndata: {data}\n\n".encode("utf-8"))
                     cursor = event_id
                 await writer.drain()
         except (ConnectionError, OSError, asyncio.CancelledError):
@@ -280,9 +271,12 @@ class MCPStreamableHTTPServer:
                 if last_event_id < 0:
                     await self._response(writer, 400, {"error": "invalid Last-Event-ID"})
                     return
-                visible = [event_id for event_id, audience, audience_session, _ in self._events if audience == token_digest and audience_session == session]
-                if visible and last_event_id < visible[0] - 1:
+                visible = self._events.get(session, ())
+                if visible and last_event_id < visible[0][0] - 1:
                     await self._response(writer, 409, {"error": "event replay window expired"})
+                    return
+                if visible and last_event_id > visible[-1][0]:
+                    await self._response(writer, 400, {"error": "Last-Event-ID is ahead of this session"})
                     return
                 await self._sse_stream(writer, last_event_id, token_digest, session)
                 return
@@ -293,6 +287,8 @@ class MCPStreamableHTTPServer:
                     await self._response(writer, 404)
                     return
                 self._sessions.pop(session, None)
+                self._events.pop(session, None)
+                self._session_event_ids.pop(session, None)
                 await self._response(writer, 200)
                 return
 
