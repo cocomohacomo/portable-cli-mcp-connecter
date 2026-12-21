@@ -289,6 +289,49 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
         self.assertTrue(self.server.gateway.cancelled, "disconnect did not request provider cancellation")
 
+
+    async def test_anonymous_loopback_requires_explicit_opt_in(self):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write((
+            f"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Accept: text/event-stream\r\nConnection: close\r\n\r\n"
+        ).encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        self.assertEqual(int(head.split(b" ", 2)[1]), 401)
+        writer.close()
+        await writer.wait_closed()
+
+        anonymous_server = MCPStreamableHTTPServer(
+            FakeGateway(), port=0, token_validator=lambda _token: False,
+            allow_anonymous_loopback=True,
+        )
+        await anonymous_server.start()
+        try:
+            port = anonymous_server.sockets[0].getsockname()[1]
+            body = {
+                "jsonrpc": "2.0", "id": 21, "method": "ping",
+                "params": {"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }},
+            }
+            raw = json.dumps(body).encode()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write((
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+                "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ping\r\n"
+                f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+            ).encode() + raw)
+            await writer.drain()
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            self.assertEqual(int(head.split(b" ", 2)[1]), 200)
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await anonymous_server.close()
+
     async def test_get_sse_replays_events_after_last_event_id(self):
         session = await self.initialize()
         event_id = await self.server.publish_event({
