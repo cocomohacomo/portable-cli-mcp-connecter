@@ -83,7 +83,7 @@ CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで�
 - [CLI機能調査・高信頼アーキテクチャ仕様](docs/CLI_CAPABILITY_SPEC_v0.2.md)
 - [Capability Registry / Native Adapter Contract](docs/ADAPTER_CONTRACT_v0.1.md)
 - [Durable Bridge / MCP Gateway Service](docs/BRIDGE_GATEWAY_STAGE_v0.1.md)
-- [2026-12-22 実装バッチ・検証範囲](docs/IMPLEMENTATION_BATCH_2026-12-22.md)
+- [2026-12-22 実装バッチ・検証範囲](docs/IMPLEMENTATION_BATCH_2026-12-22.md)\n- [残課題一覧・実装順序](docs/RESIDUAL_WORK_REGISTER_2026-12-22.md)
 
 仕様ではClaude CodeのAgent SDK、Antigravity CLIのACPを第一経路とし、各CLIのHeadless経路を補完として扱います。公式プログラム連携インターフェースで利用できる機能の同等性監査を目標とします。
 
