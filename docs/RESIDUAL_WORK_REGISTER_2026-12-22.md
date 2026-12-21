@@ -38,7 +38,7 @@ Runtime observes each new readiness identity, drains and removes the old proxy,
 marks only that provider's active ledger runs UNKNOWN, and attaches a new
 identity-pinned proxy. It never replays an interrupted request. A generation is
 attempted only once; failed attachment remains fail-closed until a new generation
-is observed. Windows process-tree cleanup now uses a kill-on-close Job Object. Guardian assigns each worker immediately after process creation; assignment failure aborts startup. The OS closes the Job handle if Guardian exits, terminating assigned descendants. A narrow spawn-to-assignment race remains because asyncio does not create the child suspended. A regression test
+is observed. Windows process-tree cleanup uses a kill-on-close Job Object. Guardian now creates every Windows child with `CREATE_SUSPENDED`, assigns it to the Job Object, then resumes its sole initial thread. Provider code cannot execute or create descendants before Job membership is established. Failure to create/assign the Job or resume exactly one initial thread aborts startup; the Job handle is closed and the child is terminated. A regression test
 forces 2 MB of post-readiness stdout and verifies that the worker receives EOF
 and exits without Guardian having to kill it.
 
@@ -128,7 +128,7 @@ and exits without Guardian having to kill it.
 
 ### Batch D: release hardening
 
-1. [implemented; CI validation pending] Windows kill-on-close Job Objects, plus POSIX process-group cleanup regression coverage.
+1. [implemented; CI validation pending] Windows `CREATE_SUSPENDED` + Job assignment + primary-thread resume, plus POSIX process-group cleanup regression coverage.
 2. Cross-process health and heartbeat.
 3. Credential lifecycle and encrypted vault for officially supported credential
    types only. Never scrape OS keychains or copy raw keychain secrets.
@@ -166,6 +166,6 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 
 - Guardian creates a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigns the worker process, and retains the handle for the worker lifetime.
 - If Guardian exits unexpectedly, Windows closes the handle and terminates assigned descendants. If Job creation or assignment fails, startup aborts instead of silently degrading.
-- Assignment occurs immediately after process creation. A narrow race remains before assignment; eliminating it requires a suspended process-creation path and is tracked for follow-up.
+- Windows children are created suspended; Guardian verifies exactly one initial thread, assigns the process to the kill-on-close Job, and resumes that thread only after successful assignment. This closes the spawn-to-assignment execution race. Any unexpected thread count or resume failure fails closed.
 - POSIX continues to use a new session/process group and TERM-to-KILL escalation.
-- Windows descendant-kill fault injection remains an acceptance test; CI compilation/import coverage is not equivalent to proving descendant cleanup.
+- A Windows regression test verifies the child cannot execute before Job assignment and starts only after the primary thread is resumed. A separate abrupt-Guardian descendant-tree fault-injection test remains an acceptance test.
