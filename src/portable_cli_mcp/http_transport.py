@@ -579,22 +579,6 @@ class MCPStreamableHTTPServer:
                 "error": {"code": -32600, "message": "invalid JSON-RPC id"}})
             return
 
-        client_capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
-        client_info = meta.get("io.modelcontextprotocol/clientInfo")
-        if (
-            not isinstance(client_info, dict)
-            or not isinstance(client_info.get("name"), str)
-            or not client_info.get("name")
-            or not isinstance(client_info.get("version"), str)
-            or not client_info.get("version")
-        ):
-            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32602, "message": "clientInfo requires non-empty name and version strings"}})
-            return
-        if not isinstance(client_capabilities, dict):
-            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32602, "message": "clientCapabilities is required and must be an object"}})
-            return
         server_meta = {
             "io.modelcontextprotocol/serverInfo": {
                 "name": "portable-cli-mcp-connecter", "version": "0.1.0"
