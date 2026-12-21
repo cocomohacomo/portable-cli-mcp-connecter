@@ -129,6 +129,21 @@ class StateStore:
                     payload_json TEXT NOT NULL,
                     UNIQUE(run_id, sequence)
                 );
+                CREATE TABLE IF NOT EXISTS capability_manifests (
+                    manifest_id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    provider_version TEXT NOT NULL,
+                    adapter_version TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    detected_at TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    previous_fingerprint TEXT,
+                    change_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(provider_id, fingerprint)
+                );
+                CREATE INDEX IF NOT EXISTS idx_capability_history
+                    ON capability_manifests(provider_id, created_at DESC);
             """)
             version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
             if version == 1:
