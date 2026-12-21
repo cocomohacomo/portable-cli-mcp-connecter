@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import sys
 import unittest
+from types import SimpleNamespace
 
 from portable_cli_mcp.capabilities import CapabilityStatus
 from portable_cli_mcp.providers.antigravity_acp import ACPStdioClient, AntigravityACPAdapter
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
+from portable_cli_mcp.adapter import AdapterRequest
 
 
 class NativeAdapterTests(unittest.TestCase):
@@ -19,6 +21,48 @@ class NativeAdapterTests(unittest.TestCase):
             self.assertTrue(manifest.capabilities)
             self.assertTrue(all(c.status is CapabilityStatus.UNKNOWN for c in manifest.capabilities))
             self.assertEqual(manifest.primary_interface, "claude-agent-sdk")
+        asyncio.run(run())
+
+
+    def test_claude_session_list_and_fork_use_public_sdk_helpers(self):
+        async def run():
+            calls = []
+
+            def list_sessions(**kwargs):
+                calls.append(("list", kwargs))
+                return [SimpleNamespace(session_id="session-1", summary="summary")]
+
+            def fork_session(session_id, **kwargs):
+                calls.append(("fork", session_id, kwargs))
+                return SimpleNamespace(session_id="forked-1")
+
+            adapter = ClaudeAgentSDKAdapter(cwd="/workspace")
+            adapter._started = True
+            adapter._sdk = SimpleNamespace(
+                list_sessions=list_sessions,
+                fork_session=fork_session,
+            )
+            listed = await adapter.invoke(AdapterRequest(
+                "list-1", "session.list", {"limit": 10, "offset": 2}
+            ))
+            self.assertEqual(listed.payload["sessions"][0]["session_id"], "session-1")
+            self.assertEqual(calls[0][1], {
+                "directory": "/workspace", "limit": 10,
+                "offset": 2, "include_worktrees": True,
+            })
+
+            forked = await adapter.invoke(AdapterRequest(
+                "fork-1", "session.fork",
+                {"session_id": "session-1", "up_to_message_id": "msg-9", "title": "branch"},
+            ))
+            self.assertEqual(forked.provider_session_id, "forked-1")
+            self.assertEqual(calls[1][1], "session-1")
+            self.assertEqual(calls[1][2]["up_to_message_id"], "msg-9")
+
+            with self.assertRaises(ValueError):
+                await adapter.invoke(AdapterRequest(
+                    "bad-list", "session.list", {"limit": True}
+                ))
         asyncio.run(run())
 
     def test_antigravity_manifest_is_fail_closed(self):
