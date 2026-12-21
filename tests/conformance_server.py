@@ -72,15 +72,16 @@ class ConformanceGateway:
     ) -> dict[str, Any]:
         publisher = kwargs.get("event_publisher")
         if _capability == "test_tool_with_progress" and publisher is not None and kwargs.get("progress_token") is not None:
-            await publisher({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": kwargs["progress_token"],
-                    "progress": 1,
-                    "total": 1,
-                },
-            })
+            for progress in (1, 2, 3):
+                await publisher({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": kwargs["progress_token"],
+                        "progress": progress,
+                        "total": 3,
+                    },
+                })
         if _capability in ("test_tool_with_logging", "test_logging_tool") and publisher is not None:
             await publisher({
                 "jsonrpc": "2.0",
