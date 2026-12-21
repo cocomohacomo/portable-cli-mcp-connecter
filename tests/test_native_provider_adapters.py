@@ -104,19 +104,19 @@ class NativeAdapterTests(unittest.TestCase):
     def test_antigravity_session_capabilities_are_negotiated(self):
         async def run():
             script = (
-                "import sys,json\\n"
-                "for line in sys.stdin:\\n"
-                " m=json.loads(line); method=m.get('method'); result={}\\n"
+                "import sys,json\n"
+                "for line in sys.stdin:\n"
+                " m=json.loads(line); method=m.get('method'); result={}\n"
                 " if method=='initialize': result={'agentInfo':{'name':'fake-agy','version':'1'},"
                 "'agentCapabilities':{'loadSession':True,'sessionCapabilities':"
-                "{'list':{},'resume':{},'close':{},'fork':{},'delete':{},'title':{}}}}\\n"
-                " elif method=='session/list': result={'sessions':[{'sessionId':'s1'}]}\\n"
-                " elif method=='session/resume': result={'resumed':True}\\n"
-                " elif method=='session/close': result={}\\n"
-                " elif method=='session/delete': result={}\\n"
-                " elif method=='session/set_title': result={'title':m['params']['title']}\\n"
-                " elif method=='session/fork': result={'sessionId':'s2'}\\n"
-                " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\\n"
+                "{'list':{},'resume':{},'close':{},'fork':{},'delete':{},'title':{}}}}\n"
+                " elif method=='session/list': result={'sessions':[{'sessionId':'s1'}]}\n"
+                " elif method=='session/resume': result={'resumed':True}\n"
+                " elif method=='session/close': result={}\n"
+                " elif method=='session/delete': result={}\n"
+                " elif method=='session/set_title': result={'title':m['params']['title']}\n"
+                " elif method=='session/fork': result={'sessionId':'s2'}\n"
+                " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
             )
             adapter = AntigravityACPAdapter(
                 command=sys.executable, args=("-u", "-c", script),
