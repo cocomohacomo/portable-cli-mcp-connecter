@@ -30,6 +30,7 @@ class AdapterRequest:
     session_id: str | None = None
     deadline: str | None = None
     idempotency_key: str | None = None
+    timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -38,6 +39,8 @@ class AdapterRequest:
             raise ValueError("operation must not be empty")
         if not isinstance(self.payload, Mapping):
             raise TypeError("payload must be a mapping")
+        if self.timeout_seconds is not None and not 0.05 <= self.timeout_seconds <= 3600:
+            raise ValueError("timeout_seconds must be between 0.05 and 3600")
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,12 +119,19 @@ class AdapterHost:
     behind one narrow interface.
     """
 
-    def __init__(self, *, store: Any | None = None, capabilities: Any | None = None) -> None:
+    def __init__(
+        self, *, store: Any | None = None, capabilities: Any | None = None,
+        max_concurrency: int = 4,
+    ) -> None:
         from .capabilities import CapabilityRegistry
 
         self.capabilities = capabilities or CapabilityRegistry()
         self.store = store
+        if not 1 <= max_concurrency <= 64:
+            raise ValueError("max_concurrency must be between 1 and 64")
         self._adapters: dict[str, NativeAdapter] = {}
+        self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._max_concurrency = max_concurrency
         self._lifecycle_lock = asyncio.Lock()
         self._closed = False
 
@@ -141,6 +151,7 @@ class AdapterHost:
                     self.store.save_capability_manifest(detected.to_dict())
                 self.capabilities.register(detected, replace=True)
                 self._adapters[provider_id] = adapter
+                self._semaphores[provider_id] = asyncio.Semaphore(self._max_concurrency)
             except BaseException:
                 try:
                     await adapter.close()
@@ -153,37 +164,60 @@ class AdapterHost:
         if self._closed:
             raise AdapterUnavailable("AdapterHost is closed")
         adapter = self._adapters.get(provider_id)
-        if adapter is None:
+        semaphore = self._semaphores.get(provider_id)
+        if adapter is None or semaphore is None:
             raise AdapterUnavailable(provider_id)
-        self.capabilities.resolve(provider_id, request.operation, require_available=True)
-        health = await adapter.health()
-        if not health.ready:
-            raise AdapterUnavailable(f"{provider_id} is not ready")
-        result = await adapter.invoke(request)
-        if result.request_id != request.request_id:
-            raise AdapterError("Adapter returned a mismatched request_id")
-        return result
+        async with semaphore:
+            if self._closed:
+                raise AdapterUnavailable("AdapterHost is closed")
+            self.capabilities.resolve(provider_id, request.operation, require_available=True)
+            health = await adapter.health()
+            if not health.ready:
+                raise AdapterUnavailable(f"{provider_id} is not ready")
+            if request.timeout_seconds is None:
+                result = await adapter.invoke(request)
+            else:
+                async with asyncio.timeout(request.timeout_seconds):
+                    result = await adapter.invoke(request)
+            if result.request_id != request.request_id:
+                raise AdapterError("Adapter returned a mismatched request_id")
+            return result
 
     async def stream(self, provider_id: str, request: AdapterRequest):
         if self._closed:
             raise AdapterUnavailable("AdapterHost is closed")
         adapter = self._adapters.get(provider_id)
-        if adapter is None:
+        semaphore = self._semaphores.get(provider_id)
+        if adapter is None or semaphore is None:
             raise AdapterUnavailable(provider_id)
-        self.capabilities.resolve(provider_id, request.operation, require_available=True)
-        health = await adapter.health()
-        if not health.ready:
-            raise AdapterUnavailable(f"{provider_id} is not ready")
-        previous_sequence = -1
-        async for event in adapter.stream(request):
-            if not isinstance(event, AdapterEvent):
-                raise AdapterError("Adapter stream yielded a non-AdapterEvent value")
-            if event.sequence <= previous_sequence:
-                raise AdapterError("Adapter event sequence must be strictly increasing")
-            previous_sequence = event.sequence
-            yield event
+        async with semaphore:
+            if self._closed:
+                raise AdapterUnavailable("AdapterHost is closed")
+            self.capabilities.resolve(provider_id, request.operation, require_available=True)
+            health = await adapter.health()
+            if not health.ready:
+                raise AdapterUnavailable(f"{provider_id} is not ready")
+            previous_sequence = -1
+            async def consume():
+                nonlocal previous_sequence
+                async for event in adapter.stream(request):
+                    if not isinstance(event, AdapterEvent):
+                        raise AdapterError("Adapter stream yielded a non-AdapterEvent value")
+                    if event.sequence <= previous_sequence:
+                        raise AdapterError("Adapter event sequence must be strictly increasing")
+                    previous_sequence = event.sequence
+                    yield event
+            if request.timeout_seconds is None:
+                async for event in consume():
+                    yield event
+            else:
+                async with asyncio.timeout(request.timeout_seconds):
+                    async for event in consume():
+                        yield event
 
     async def cancel(self, provider_id: str, request_id: str) -> bool:
+        if self._closed:
+            raise AdapterUnavailable("AdapterHost is closed")
         adapter = self._adapters.get(provider_id)
         if adapter is None:
             raise AdapterUnavailable(provider_id)
@@ -203,11 +237,17 @@ class AdapterHost:
             errors: list[BaseException] = []
             for provider_id, adapter in reversed(tuple(self._adapters.items())):
                 try:
-                    await adapter.close()
+                    semaphore = self._semaphores.get(provider_id)
+                    if semaphore is not None:
+                        async with semaphore:
+                            await adapter.close()
+                    else:
+                        await adapter.close()
                 except BaseException as exc:
                     errors.append(exc)
                 finally:
                     self._adapters.pop(provider_id, None)
+                    self._semaphores.pop(provider_id, None)
                     self.capabilities.unregister(provider_id)
             if errors:
                 raise AdapterError(f"{len(errors)} adapter(s) failed to close") from errors[0]
