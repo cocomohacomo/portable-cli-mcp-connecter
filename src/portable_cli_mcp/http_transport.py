@@ -366,12 +366,12 @@ class MCPStreamableHTTPServer:
             self._sse_writers.add(writer)
             try:
                 writer.write((
-                    "HTTP/1.1 200 OK\\r\\n"
-                    "Content-Type: text/event-stream\\r\\n"
-                    "Cache-Control: no-cache, no-store\\r\\n"
-                    "X-Accel-Buffering: no\\r\\n"
-                    "Connection: keep-alive\\r\\n"
-                    "MCP-Protocol-Version: 2026-07-28\\r\\n\\r\\n"
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache, no-store\r\n"
+                    "X-Accel-Buffering: no\r\n"
+                    "Connection: keep-alive\r\n"
+                    "MCP-Protocol-Version: 2026-07-28\r\n\r\n"
                 ).encode("ascii"))
                 await writer.drain()
                 acknowledgement = {
@@ -383,13 +383,13 @@ class MCPStreamableHTTPServer:
                     },
                 }
                 data = json.dumps(acknowledgement, ensure_ascii=False, separators=(",", ":"))
-                writer.write(f"event: message\\ndata: {data}\\n\\n".encode("utf-8"))
+                writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
                 await writer.drain()
                 while not writer.is_closing() and not self._shutdown_event.is_set():
                     try:
                         await asyncio.wait_for(self._shutdown_event.wait(), 1.0)
                     except TimeoutError:
-                        writer.write(b": keep-alive\\n\\n")
+                        writer.write(b": keep-alive\n\n")
                         await writer.drain()
                 if self._shutdown_event.is_set() and not writer.is_closing():
                     response = {
@@ -403,7 +403,7 @@ class MCPStreamableHTTPServer:
                         },
                     }
                     data = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
-                    writer.write(f"event: message\\ndata: {data}\\n\\n".encode("utf-8"))
+                    writer.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
                     await writer.drain()
             except (ConnectionError, OSError, asyncio.CancelledError):
                 pass
