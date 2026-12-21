@@ -77,6 +77,12 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["duplicate"])
         self.assertEqual(result["result"]["payload"]["accepted"], True)
 
+    async def test_invocation_validates_provider_json_schema(self):
+        with self.assertRaises(ValueError):
+            await self.gateway.call_tool("valid", "demo", "session.send", {
+                "request_id": "g-invalid", "arguments": {"prompt": 42},
+            })
+
     async def test_unknown_capability_is_not_published(self):
         self.assertNotIn("demo__session__fork", [x["name"] for x in self.gateway.list_tools("valid")])
 
