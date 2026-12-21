@@ -26,7 +26,7 @@ def _encode_frame(value: Mapping[str, Any], max_message_bytes: int) -> bytes:
         raw = json.dumps(
             dict(value), ensure_ascii=False, allow_nan=False,
             separators=(",", ":"),
-        ).encode("utf-8") + b"\\n"
+        ).encode("utf-8") + b"\n"
     except (TypeError, ValueError) as exc:
         raise IPCError("message is not JSON serializable") from exc
     if len(raw) > max_message_bytes:
@@ -35,7 +35,7 @@ def _encode_frame(value: Mapping[str, Any], max_message_bytes: int) -> bytes:
 
 
 def _decode_frame(raw: bytes, max_message_bytes: int) -> dict[str, Any]:
-    if not raw or len(raw) > max_message_bytes or not raw.endswith(b"\\n"):
+    if not raw or len(raw) > max_message_bytes or not raw.endswith(b"\n"):
         raise IPCError("invalid or oversized IPC frame")
     try:
         value = json.loads(raw.decode("utf-8"))
