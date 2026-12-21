@@ -78,6 +78,8 @@ class SessionEventBridge:
         except BaseException as exc:
             self._mark_failed(run["run_id"], type(exc).__name__)
             raise
+        finally:
+            self.adapters.release_request(request.request_id)
 
     async def stream(self, provider_id: str, request: AdapterRequest) -> AsyncIterator[dict[str, Any]]:
         run, created = self.store.create_run(
@@ -115,12 +117,17 @@ class SessionEventBridge:
         except asyncio.CancelledError:
             self._mark_unknown(run["run_id"], "stream_cancelled")
             raise
+        except GeneratorExit:
+            self._mark_unknown(run["run_id"], "stream_consumer_disconnected")
+            raise
         except TimeoutError:
             self._mark_unknown(run["run_id"], "stream_timeout_outcome_unknown")
             raise
         except BaseException as exc:
             self._mark_failed(run["run_id"], type(exc).__name__)
             raise
+        finally:
+            self.adapters.release_request(request.request_id)
 
     async def cancel(self, provider_id: str, request_id: str) -> dict[str, Any]:
         run = self._find_run(request_id)
