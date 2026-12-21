@@ -23,6 +23,24 @@ class MCPHTTPError(RuntimeError):
     pass
 
 
+def _accepts_media_type(header: str, media_type: str) -> bool:
+    for item in header.split(","):
+        parts = [part.strip() for part in item.split(";")]
+        if not parts or parts[0].lower() != media_type:
+            continue
+        quality = 1.0
+        for parameter in parts[1:]:
+            if parameter.lower().startswith("q="):
+                try:
+                    quality = float(parameter[2:])
+                except ValueError:
+                    quality = 0.0
+                break
+        if 0.0 < quality <= 1.0:
+            return True
+    return False
+
+
 def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]) -> str:
     fingerprint = hashlib.sha256(json.dumps(
         {"tool": tool_name, "arguments": arguments},
@@ -843,7 +861,7 @@ class MCPStreamableHTTPServer:
                 if self._sessions.get(session) != token_digest:
                     await self._response(writer, 404, {"error": "valid MCP session required"})
                     return
-                if "text/event-stream" not in headers.get("accept", ""):
+                if not _accepts_media_type(headers.get("accept", ""), "text/event-stream"):
                     await self._response(writer, 406, {"error": "GET requires text/event-stream"})
                     return
                 try:
@@ -903,7 +921,10 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"error": "Content-Type must be application/json"})
                 return
             accept = headers.get("accept", "application/json")
-            if "application/json" not in accept or "text/event-stream" not in accept:
+            if (
+                not _accepts_media_type(accept, "application/json")
+                or not _accepts_media_type(accept, "text/event-stream")
+            ):
                 await self._response(writer, 406, {"error": "Accept must include application/json and text/event-stream"})
                 return
 
