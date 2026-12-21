@@ -56,6 +56,13 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(inserted_again)
         self.assertEqual(event["sequence"], duplicate["sequence"])
 
+    def test_event_size_limit_rejects_oversized_payload(self):
+        run, _ = self.store.create_run("req-large-event", "claude", {})
+        with self.assertRaises(ValueError):
+            self.store.append_event(
+                run["run_id"], "evt-large", "provider.output", {"text": "x" * 1_100_000}
+            )
+
     def test_restart_marks_active_run_unknown_without_replay(self):
         run, _ = self.store.create_run("req-4", "claude", {})
         self.store.transition(run["run_id"], "persisted")
