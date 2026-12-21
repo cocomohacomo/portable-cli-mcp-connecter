@@ -33,25 +33,26 @@ durable ApprovalBroker database and remain fail-closed when no approval exists.
 
 This is process-boundary integration, not a claim of complete provider parity.
 Configured workers start live provider adapters, but all discovered capability
-entries remain UNKNOWN until operation-specific behavioral verification. Worker
-restart is intentionally disabled in this batch: after an unexpected exit the
-provider becomes unavailable rather than silently replacing the generation.
-Automatic proxy reattachment is intentionally deferred: workers use a zero-restart
-budget in this batch. Runtime now removes a provider from AdapterHost and marks
-only that provider's active ledger runs UNKNOWN when its worker exits. Windows
+entries remain UNKNOWN until operation-specific behavioral verification. Worker restart uses a bounded three-restart budget with exponential backoff.
+Runtime observes each new readiness identity, drains and removes the old proxy,
+marks only that provider's active ledger runs UNKNOWN, and attaches a new
+identity-pinned proxy. It never replays an interrupted request. A generation is
+attempted only once; failed attachment remains fail-closed until a new generation
+is observed. Windows
 process-tree cleanup remains best-effort pending Job Objects. A regression test
 forces 2 MB of post-readiness stdout and verifies that the worker receives EOF
 and exits without Guardian having to kill it.
 
-## MCP Streamable HTTP SSE batch (implementation added; CI validation pending)
+## MCP Streamable HTTP SSE and provider event integration (implementation added; CI validation pending)
 
 - POST negotiates JSON or a single-message SSE response through `Accept`.
-- GET opens an authenticated SSE stream bound to the same bearer identity as the MCP session.
-- `publish_event()` assigns monotonically increasing event IDs and stores a bounded 512-event replay window.
-- `Last-Event-ID` replays later events; requests older than the retained window receive HTTP 409.
-- Event payloads are isolated by bearer-token digest; one token cannot replay another token's events.
-- Stream shutdown wakes waiting handlers, and client disconnects release stream writers.
-- Current limitation: provider/Worker/SessionEventBridge events are not automatically forwarded to `publish_event`; producers must publish explicitly. Disconnect does not yet cancel an active provider operation, and this is not claimed as complete MCP conformance.
+- GET opens an authenticated SSE stream bound to the exact MCP session and bearer token.
+- Each MCP session has an independent monotonically increasing event ID and 512-event replay window; another session cannot observe or evict its event history.
+- `Last-Event-ID` resumes within that session; stale cursors receive HTTP 409 and future cursors HTTP 400.
+- MCP `tools/call` with `_meta.progressToken` uses the provider's native adapter stream, persists events through SessionEventBridge, and publishes `notifications/message` plus `notifications/progress` to that session's GET stream.
+- A terminal run-state notification is published after stream completion. Historical duplicate runs are not re-published.
+- SSE delivery failures do not interrupt an otherwise-running provider operation. Token revocation or MCP session deletion terminates an open SSE stream.
+- Current limitation: disconnecting the GET observer does not yet cancel the POST/provider operation. The durable bridge marks cancellation/uncertain outcomes UNKNOWN when its own stream is cancelled, but HTTP disconnect propagation and official MCP conformance tests remain open.
 
 ## Residual work register
 
@@ -62,7 +63,6 @@ and exits without Guardian having to kill it.
 | P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
 | P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
 | P0 | Lifecycle | Ensure Guardian reaps the full process tree on all supported OSes | Windows Job Object + POSIX process-group tests |
-| P0 | MCP | Wire Worker and durable SessionEventBridge events into bearer-scoped SSE publisher | end-to-end provider event delivery tests |
 | P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and disconnect cancellation semantics | official protocol conformance suite + disconnect fault injection |
 | P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
 | P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
@@ -96,9 +96,10 @@ and exits without Guardian having to kill it.
 2. [done] Add authenticated GET SSE streams with bearer-scoped event IDs, bounded replay, and `Last-Event-ID` recovery.
 3. [done] Reject stale replay cursors with HTTP 409 and enforce payload limits.
 4. [partial] Add transport tests for replay, response negotiation, and replay-window expiry; CI has not yet validated them.
-5. Wire Worker and SessionEventBridge events into the publisher.
-6. Implement disconnect cancellation semantics only where the provider confirms cancellation; otherwise persist UNKNOWN.
-7. Run the official MCP Streamable HTTP conformance suite and hostile-input tests.
+5. [done] Wire SessionEventBridge provider stream events to session-scoped SSE notifications when the MCP progress token is supplied.
+6. [done] Isolate each session's event buffer and terminate streams after session deletion or token revocation.
+7. [partial] Propagate HTTP observer disconnect to provider cancellation only where the provider confirms cancellation; otherwise persist UNKNOWN.
+8. Run the official MCP Streamable HTTP conformance suite and hostile-input tests.
 
 ### Batch C: Runtime and provider parity
 
@@ -139,7 +140,9 @@ and exits without Guardian having to kill it.
 Worker RPC tests include generation mismatch and abandoned-stream cleanup;
 Supervisor tests cover stdin startup handoff, readiness forwarding, clean
 shutdown, and high-volume worker stdout draining. HTTP tests cover SSE response
-negotiation, bearer-scoped replay, and replay-window expiry. Runtime/provider live-start tests still require installed Claude SDK
+negotiation, per-session replay isolation, progress notification forwarding, and
+replay-window expiry. Bridge tests verify worker IPC failure becomes UNKNOWN;
+gateway tests verify provider stream notifications and terminal state publication. Runtime/provider live-start tests still require installed Claude SDK
 or an authenticated Antigravity CLI. Current branch CI must complete before this
 batch is marked validated. Do not merge this branch until all required CI jobs pass.
 and the remaining integration boundaries are accurately represented in docs.
