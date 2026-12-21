@@ -43,6 +43,21 @@ class AuthenticatedIPCHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.close()
 
+
+    async def test_provider_ipc_error_message_is_redacted(self):
+        async def broken(_params):
+            raise IPCError("secret-provider-detail")
+
+        server = AuthenticatedIPCServer({"broken": broken}, SECRET)
+        port = await server.start()
+        try:
+            client = AuthenticatedIPCClient("127.0.0.1", port, SECRET)
+            with self.assertRaisesRegex(IPCError, "IPCError") as raised:
+                await client.call("broken")
+            self.assertNotIn("secret-provider-detail", str(raised.exception))
+        finally:
+            await server.close()
+
     async def test_invalid_authentication_is_rejected(self):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         try:
