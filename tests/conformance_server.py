@@ -11,22 +11,30 @@ class ConformanceGateway:
     default_provider = "conformance"
 
     def list_tools(self, _token: str) -> list[dict[str, Any]]:
-        return [{
-            "name": "test_simple_text",
-            "description": "Echo a text value for protocol conformance tests.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
+        schema = {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        }
+        return [
+            {
+                "name": "test_simple_text",
+                "description": "Echo a text value for protocol conformance tests.",
+                "inputSchema": schema,
             },
-        }]
+            {
+                "name": "test_tool_with_progress",
+                "description": "Emit progress before returning a text result.",
+                "inputSchema": schema,
+            },
+        ]
 
     async def call_tool(
         self, _token: str, _provider: str, _capability: str,
         arguments: dict[str, Any], **kwargs: Any,
     ) -> dict[str, Any]:
         publisher = kwargs.get("event_publisher")
-        if publisher is not None and kwargs.get("progress_token") is not None:
+        if _capability == "test_tool_with_progress" and publisher is not None and kwargs.get("progress_token") is not None:
             await publisher({
                 "jsonrpc": "2.0",
                 "method": "notifications/progress",
