@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from .worker_rpc import AdapterWorkerRPCServer
@@ -38,7 +39,10 @@ def _adapter(config: dict[str, Any]):
         allowed = {"command", "args", "workspace", "request_timeout", "approval_timeout"}
         if set(options) - allowed:
             raise ValueError("unsupported Antigravity worker option")
-        return AntigravityACPAdapter(**options)
+        from .security import ApprovalBroker
+        approval_path = config.get("approval_db_path")
+        broker = ApprovalBroker(Path(approval_path)) if isinstance(approval_path, str) else None
+        return AntigravityACPAdapter(**options, approval_broker=broker)
     raise ValueError("unsupported provider_id")
 
 
