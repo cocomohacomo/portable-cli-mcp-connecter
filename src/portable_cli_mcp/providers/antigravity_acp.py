@@ -9,7 +9,6 @@ import asyncio
 import json
 import shutil
 from typing import Any, Mapping
-from urllib.parse import urlparse
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
@@ -160,6 +159,7 @@ class AntigravityACPAdapter:
         self.client: ACPStdioClient | None = None
         self._sessions: set[str] = set()
         self._event_seq = 0
+        self._prompt_lock = asyncio.Lock()
         self._started = False
         self._version = "unknown"
 
