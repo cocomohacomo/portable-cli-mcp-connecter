@@ -297,7 +297,7 @@ class StateStore:
                         raise StoreError(f"Backup integrity check failed: {check}")
                 finally:
                     target.close()
-            with open(temp_name, "rb") as stream:
+            with open(temp_name, "r+b") as stream:
                 os.fsync(stream.fileno())
             os.replace(temp_name, destination)
             try:
