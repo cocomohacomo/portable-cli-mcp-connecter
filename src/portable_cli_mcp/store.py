@@ -1,0 +1,255 @@
+"""Crash-conscious SQLite run/event ledger.
+
+The ledger provides idempotent request admission, explicit state transitions,
+ordered/deduplicated events, integrity checks, and consistent online backups.
+It intentionally does not claim exactly-once execution of external processes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA_VERSION = 1
+ACTIVE_STATES = ("accepted", "persisted", "starting", "running", "awaiting_approval", "cancelling")
+TERMINAL_STATES = ("succeeded", "failed", "cancelled", "unknown")
+ALLOWED_TRANSITIONS = {
+    "accepted": {"persisted", "failed", "cancelled", "unknown"},
+    "persisted": {"starting", "failed", "cancelled", "unknown"},
+    "starting": {"running", "failed", "cancelled", "unknown"},
+    "running": {"awaiting_approval", "cancelling", "succeeded", "failed", "cancelled", "unknown"},
+    "awaiting_approval": {"running", "cancelling", "failed", "cancelled", "unknown"},
+    "cancelling": {"cancelled", "failed", "unknown"},
+    "succeeded": set(), "failed": set(), "cancelled": set(), "unknown": set(),
+}
+
+
+class StoreError(RuntimeError):
+    pass
+
+
+class IdempotencyConflict(StoreError):
+    """A request_id was reused with a different request payload."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class StateStore:
+    def __init__(self, path: str | Path, busy_timeout_ms: int = 5000) -> None:
+        self.path = Path(path)
+        self.busy_timeout_ms = busy_timeout_ms
+        self._lock = threading.RLock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self.path, timeout=self.busy_timeout_ms / 1000, isolation_level=None
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+        connection.execute("PRAGMA synchronous=FULL")
+        return connection
+
+    def _initialize(self) -> None:
+        with self._lock, self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    version INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO schema_meta(singleton, version) VALUES(1, 1);
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    payload_digest TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    process_id INTEGER,
+                    provider_session_id TEXT,
+                    error_code TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
+                CREATE TABLE IF NOT EXISTS events (
+                    event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE(run_id, sequence)
+                );
+            """)
+            version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise StoreError(f"Unsupported database schema version: {version}")
+
+    @staticmethod
+    def _json(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def create_run(self, request_id: str, provider: str, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if not request_id or len(request_id) > 200:
+            raise ValueError("request_id must contain 1..200 characters")
+        if not provider or len(provider) > 80:
+            raise ValueError("provider must contain 1..80 characters")
+        digest = hashlib.sha256(self._json(payload).encode("utf-8")).hexdigest()
+        now, run_id = utc_now(), str(uuid.uuid4())
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM runs WHERE request_id=?", (request_id,)).fetchone()
+            if row:
+                if row["payload_digest"] != digest or row["provider"] != provider:
+                    db.rollback()
+                    raise IdempotencyConflict("request_id already exists with a different payload")
+                db.commit()
+                return dict(row), False
+            db.execute(
+                "INSERT INTO runs(run_id,request_id,payload_digest,provider,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (run_id, request_id, digest, provider, "accepted", now, now),
+            )
+            db.execute(
+                "INSERT INTO events(event_id,run_id,sequence,event_type,created_at,payload_json) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), run_id, 1, "run.accepted", now, self._json({"provider": provider})),
+            )
+            db.commit()
+            return self.get_run(run_id), True
+
+    def transition(self, run_id: str, new_state: str, *, error_code: str | None = None,
+                   process_id: int | None = None, provider_session_id: str | None = None) -> dict[str, Any]:
+        if new_state not in ALLOWED_TRANSITIONS:
+            raise ValueError(f"Unknown run state: {new_state}")
+        now = utc_now()
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                db.rollback()
+                raise StoreError(f"Run not found: {run_id}")
+            old_state = row["state"]
+            if new_state == old_state:
+                db.commit()
+                return self.get_run(run_id)
+            if new_state not in ALLOWED_TRANSITIONS[old_state]:
+                db.rollback()
+                raise StoreError(f"Invalid run transition: {old_state} -> {new_state}")
+            db.execute(
+                "UPDATE runs SET state=?,updated_at=?,error_code=COALESCE(?,error_code),"
+                "process_id=COALESCE(?,process_id),provider_session_id=COALESCE(?,provider_session_id) "
+                "WHERE run_id=?",
+                (new_state, now, error_code, process_id, provider_session_id, run_id),
+            )
+            sequence = db.execute(
+                "SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO events(event_id,run_id,sequence,event_type,created_at,payload_json) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), run_id, sequence, f"run.{new_state}", now,
+                 self._json({"from": old_state, "to": new_state, "error_code": error_code})),
+            )
+            db.commit()
+            return self.get_run(run_id)
+
+    def append_event(self, run_id: str, event_id: str, event_type: str,
+                     payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if not event_id or not event_type:
+            raise ValueError("event_id and event_type are required")
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
+            if existing:
+                if existing["run_id"] != run_id or existing["event_type"] != event_type:
+                    db.rollback()
+                    raise StoreError("event_id was reused with conflicting event data")
+                db.commit()
+                return dict(existing), False
+            if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone() is None:
+                db.rollback()
+                raise StoreError(f"Run not found: {run_id}")
+            sequence = db.execute(
+                "SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            row = (event_id, run_id, sequence, event_type, utc_now(), self._json(payload))
+            db.execute(
+                "INSERT INTO events(event_id,run_id,sequence,event_type,created_at,payload_json) "
+                "VALUES(?,?,?,?,?,?)", row
+            )
+            db.commit()
+            return dict(zip(("event_id", "run_id", "sequence", "event_type", "created_at", "payload_json"), row)), True
+
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"Run not found: {run_id}")
+            return dict(row)
+
+    def get_events(self, run_id: str, after_sequence: int = 0, limit: int = 500) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 5000:
+            raise ValueError("limit must be between 1 and 5000")
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?",
+                (run_id, after_sequence, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def mark_interrupted_unknown(self) -> int:
+        """Never replay an operation whose external process outcome cannot be proven."""
+        count = 0
+        for state in ACTIVE_STATES:
+            with self._lock, self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                rows = db.execute("SELECT run_id FROM runs WHERE state=?", (state,)).fetchall()
+                for row in rows:
+                    self.transition(row["run_id"], "unknown", error_code="runtime_restarted")
+                    count += 1
+                db.commit()
+        return count
+
+    def integrity_check(self) -> list[str]:
+        with self._lock, self._connect() as db:
+            return [row[0] for row in db.execute("PRAGMA integrity_check").fetchall()]
+
+    def backup(self, destination: str | Path) -> Path:
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp",
+                                         dir=destination.parent)
+        os.close(fd)
+        try:
+            with self._lock, self._connect() as source:
+                target = sqlite3.connect(temp_name)
+                try:
+                    source.backup(target)
+                    target.execute("PRAGMA integrity_check")
+                finally:
+                    target.close()
+            with open(temp_name, "rb") as stream:
+                os.fsync(stream.fileno())
+            os.replace(temp_name, destination)
+            return destination
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+            raise
