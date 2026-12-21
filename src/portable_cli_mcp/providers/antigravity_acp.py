@@ -15,7 +15,9 @@ from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
 
 
 class ACPProtocolError(AdapterError):
-    pass
+    def __init__(self, message: str, *, code: int | str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ACPStdioClient:
@@ -99,7 +101,10 @@ class ACPStdioClient:
                     future = self._pending.get(message["id"])
                     if future is not None and not future.done():
                         if "error" in message:
-                            future.set_exception(ACPProtocolError("ACP request failed: " + str(message["error"].get("code", "unknown"))))
+                            future.set_exception(ACPProtocolError(
+                                "ACP request failed: " + str(message["error"].get("code", "unknown")),
+                                code=message["error"].get("code"),
+                            ))
                         else:
                             future.set_result(message.get("result") or {})
                 elif "method" in message:
@@ -337,7 +342,12 @@ class AntigravityACPAdapter:
             session_id = request.session_id or request.payload.get("session_id")
             if not isinstance(session_id, str) or not session_id:
                 raise ValueError("session_id is required")
-            result = await client.request("session/delete", {"sessionId": session_id})
+            try:
+                result = await client.request("session/delete", {"sessionId": session_id})
+            except ACPProtocolError as exc:
+                if exc.code != -32002:
+                    raise
+                result = {}
             self._sessions.discard(session_id)
             return AdapterResult(request.request_id, "completed", {"deleted": True, **result}, session_id)
         if request.operation == "session.set_title":
