@@ -115,7 +115,7 @@ class NativeAdapterTests(unittest.TestCase):
                 " elif method=='session/close': result={}\n"
                 " elif method=='session/delete': result={}\n"
                 " elif method=='session/set_title': result={'title':m['params']['title']}\n"
-                " elif method=='session/fork': result={'sessionId':'s2'}\n"
+                " elif method=='session/fork': result={'sessionId':'s2'} if 'cwd' in m['params'] and m['params'].get('cursorId')=='cursor-1' else {}\n"
                 " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
             )
             adapter = AntigravityACPAdapter(
@@ -143,7 +143,7 @@ class NativeAdapterTests(unittest.TestCase):
                 ))
                 self.assertEqual(renamed.payload["title"], "new title")
                 forked = await adapter.invoke(AdapterRequest(
-                    "fork", "session.fork", {"session_id": "s1"}
+                    "fork", "session.fork", {"session_id": "s1", "cursor_id": "cursor-1"}
                 ))
                 self.assertEqual(forked.provider_session_id, "s2")
             finally:
