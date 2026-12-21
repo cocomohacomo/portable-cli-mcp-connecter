@@ -4,9 +4,9 @@ USB上のCLIエージェントを安全に起動・管理し、MCP経由で公�
 
 ## 現在の実装状況
 
-初期基盤を実装中です。現段階で利用できるのは、ポータブルディレクトリ初期化、設定検証、SQLite状態台帳、要求IDによる重複受付防止、イベント順序・重複排除、Guardianプロセスによる親ランタイム異常終了時の子プロセス回収、Supervisorによる子プロセス管理、単一インスタンスロック、再起動後の不確実な実行の `unknown` 化、資格情報らしいイベント値のマスキング、要求/イベントサイズ上限、バックアップです。
+ポータブルランタイム、SQLite状態台帳、認証付きIPC、Worker RPC、Guardian/Supervisor管理下の固定Worker起動、RuntimeからのClaude/Antigravity Worker登録、MCP GatewayのJSONモードを実装中です。WorkerのIPC秘密情報はRuntimeが起動時に生成し、GuardianからWorkerへstdinパイプで渡します。設定ファイル、argv、環境変数には保存しません。
 
-**Streamable HTTP MCP Server、Claude Agent SDK Adapter、Antigravity ACP Client、認証Broker、Tunnelはまだ未実装です。** Capability Registry、共通Native Adapter Contract、永続化されたSession/Event Bridge、認可付きGatewayサービス層、Claude/Antigravityのfail-closed検出コマンドを追加済みです。実CLI AdapterとStreamable HTTP MCP transportはまだ接続されていません。 仕様上の完成機能と実装済み機能を混同しないでください。
+Claude Agent SDKとAntigravity ACPのアダプターはWorker内で起動できます。検出された機能は、個別の動作検証が終わるまでUNKNOWNのままです。Worker異常終了時の自動再接続、実行中要求のUNKNOWN照合、MCP SSE/再開配信、Windows Job Objects、完全な機能同等性監査は未完了です。CI成功と実CLI実機検証を区別し、未検証機能を利用可能と表示しません。
 
 ## 開発環境
 
@@ -31,7 +31,7 @@ portable-cli-mcp --root ./portable-runtime status
 portable-cli-mcp --root ./portable-runtime probe
 ```
 
-既定の構成では外部CLIを起動しません。CLIプロセスのSupervisorを試す場合は、`config/runtime.json` の `adapters` に、実行ファイルと引数を配列で指定します。シェル文字列は受け付けません。
+既定の構成では外部CLIを起動しません。ネイティブWorkerを起動する場合は `workers` に `claude` または `antigravity` と許可されたオプションを指定します。旧来の任意プロセス監視は `adapters` に実行ファイルと引数の配列を指定します。シェル文字列は受け付けません。
 
 ```json
 {
