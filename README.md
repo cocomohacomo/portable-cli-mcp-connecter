@@ -6,7 +6,7 @@ USB上のCLIエージェントを安全に起動・管理し、MCP経由で公�
 
 初期基盤を実装中です。現段階で利用できるのは、ポータブルディレクトリ初期化、設定検証、SQLite状態台帳、要求IDによる重複受付防止、イベント順序・重複排除、Guardianプロセスによる親ランタイム異常終了時の子プロセス回収、Supervisorによる子プロセス管理、単一インスタンスロック、再起動後の不確実な実行の `unknown` 化、資格情報らしいイベント値のマスキング、要求/イベントサイズ上限、バックアップです。
 
-**MCP Gateway、Claude Agent SDK Adapter、Antigravity ACP Adapter、認証Broker、Tunnelはまだ未実装です。** Capability Registry、共通Native Adapter Contract、永続化されたSession/Event Bridge、認可付きGatewayサービス層、Claude/Antigravityのfail-closed検出コマンドを追加済みです。実CLI AdapterとStreamable HTTP MCP transportはまだ接続されていません。 仕様上の完成機能と実装済み機能を混同しないでください。
+**Streamable HTTP MCP Server、Claude Agent SDK Adapter、Antigravity ACP Client、認証Broker、Tunnelはまだ未実装です。** Capability Registry、共通Native Adapter Contract、永続化されたSession/Event Bridge、認可付きGatewayサービス層、Claude/Antigravityのfail-closed検出コマンドを追加済みです。実CLI AdapterとStreamable HTTP MCP transportはまだ接続されていません。 仕様上の完成機能と実装済み機能を混同しないでください。
 
 ## 開発環境
 
