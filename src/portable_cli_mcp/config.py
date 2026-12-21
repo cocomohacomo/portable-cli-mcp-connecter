@@ -17,7 +17,6 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class RuntimeConfig:
     schema_version: int = 1
-    max_parallel_adapters: int = 2
     shutdown_grace_seconds: float = 8.0
     store_busy_timeout_ms: int = 5000
     data_dir: str = "data"
@@ -44,8 +43,6 @@ class RuntimeConfig:
     def validate(self) -> None:
         if self.schema_version != 1:
             raise ConfigError(f"Unsupported config schema_version: {self.schema_version}")
-        if not 1 <= self.max_parallel_adapters <= 32:
-            raise ConfigError("max_parallel_adapters must be between 1 and 32")
         if not 0.1 <= self.shutdown_grace_seconds <= 120:
             raise ConfigError("shutdown_grace_seconds must be between 0.1 and 120")
         if not 100 <= self.store_busy_timeout_ms <= 120000:
