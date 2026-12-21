@@ -203,7 +203,8 @@ class AntigravityACPAdapter:
             ("session.new", "Create session"), ("session.prompt", "Send prompt"),
             ("session.list", "List sessions"), ("session.load", "Load session"),
             ("session.resume", "Resume session"), ("session.close", "Close session"),
-            ("session.fork", "Fork session"), ("session.cancel", "Cancel turn"),
+            ("session.fork", "Fork session"), ("session.delete", "Delete session"),
+            ("session.set_title", "Rename session"), ("session.cancel", "Cancel turn"),
             ("session.set_mode", "Set execution mode"), ("session.set_model", "Set model"),
             ("permission.request", "Native permission requests"), ("files.diff", "File diffs"),
             ("elicitation", "Interactive questions"), ("hooks", "Lifecycle hooks"),
@@ -318,6 +319,28 @@ class AntigravityACPAdapter:
                 "mcpServers": [],
             })
             self._sessions.add(session_id)
+            return AdapterResult(request.request_id, "completed", result, session_id)
+        if request.operation == "session.delete":
+            if not self._supports_session("delete"):
+                raise AdapterError("Antigravity ACP agent did not advertise session delete support")
+            session_id = request.session_id or request.payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            result = await client.request("session/delete", {"sessionId": session_id})
+            self._sessions.discard(session_id)
+            return AdapterResult(request.request_id, "completed", {"deleted": True, **result}, session_id)
+        if request.operation == "session.set_title":
+            if not self._supports_session("title"):
+                raise AdapterError("Antigravity ACP agent did not advertise session title support")
+            session_id = request.session_id or request.payload.get("session_id")
+            title = request.payload.get("title")
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id is required")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("title must be a non-empty string")
+            result = await client.request("session/set_title", {
+                "sessionId": session_id, "title": title.strip(),
+            })
             return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation == "session.close":
             if not self._supports_session("close"):
