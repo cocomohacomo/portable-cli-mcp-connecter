@@ -24,6 +24,18 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="Show local runtime readiness")
     commands.add_parser("probe", help="Detect installed Claude/Antigravity interfaces and persist capability inventory")
     commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
+    serve = commands.add_parser("serve", help="Run the authenticated MCP Streamable HTTP endpoint on loopback")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
+    issue = commands.add_parser("token-issue", help="Issue a scoped bearer token (shown once)")
+    issue.add_argument("--scope", action="append", required=True, help="Capability scope; repeat as needed")
+    issue.add_argument("--ttl", type=int, help="Lifetime in seconds (60..31536000)")
+    revoke = commands.add_parser("token-revoke", help="Revoke a token by token ID")
+    revoke.add_argument("token_id")
+    commands.add_parser("approval-list", help="List pending human approval requests")
+    decide = commands.add_parser("approval-decide", help="Approve or deny a pending request")
+    decide.add_argument("approval_id")
+    decide.add_argument("--allow", action="store_true", help="Approve (default is deny)")
     return parser
 
 
@@ -59,6 +71,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "supervise":
             asyncio.run(_supervise(runtime))
             return 0
+        if args.command == "token-issue":
+            token, token_id = runtime.token_broker.issue(args.scope, ttl_seconds=args.ttl)
+            print(json.dumps({"token": token, "token_id": token_id,
+                              "warning": "Store this token securely; it will not be shown again."},
+                             ensure_ascii=False))
+            return 0
+        if args.command == "token-revoke":
+            print(json.dumps({"revoked": runtime.token_broker.revoke(args.token_id)}))
+            return 0
+        if args.command == "approval-list":
+            print(json.dumps(runtime.approval_broker.pending(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "approval-decide":
+            changed = runtime.approval_broker.decide(args.approval_id, allow=args.allow)
+            print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
+            return 0 if changed else 2
+        if args.command == "serve":
+            asyncio.run(_serve(runtime, args.host, args.port))
+            return 0
         report = runtime.health()
         report.update({
             "version": __version__,
@@ -70,6 +101,35 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(f"portable-cli-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+
+
+async def _serve(runtime: Runtime, host: str, port: int) -> None:
+    import signal
+    from .gateway import MCPGatewayService
+    from .http_transport import MCPStreamableHTTPServer
+
+    loop = asyncio.get_running_loop()
+    stopped = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stopped.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    await runtime.start()
+    gateway = MCPGatewayService(runtime.capabilities, runtime.bridge,
+                                runtime.token_broker.authorize)
+    server = MCPStreamableHTTPServer(gateway, host=host, port=port,
+                                     token_validator=runtime.token_broker.authenticate)
+    try:
+        await server.start()
+        print(json.dumps({"state": "serving", "address": f"{host}:{port}",
+                          "transport": "MCP Streamable HTTP JSON mode",
+                          "sse": "not implemented"}, ensure_ascii=False), flush=True)
+        await stopped.wait()
+    finally:
+        await server.close()
+        backup = await runtime.stop()
+        print(json.dumps({"state": "stopped", "backup": str(backup)}, ensure_ascii=False), flush=True)
 
 
 async def _supervise(runtime: Runtime) -> None:
