@@ -22,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("init", help="Create the portable directory layout and default config")
     commands.add_parser("doctor", help="Validate configuration and persistent state")
     commands.add_parser("status", help="Show local runtime readiness")
+    commands.add_parser("probe", help="Detect installed Claude/Antigravity interfaces and persist capability inventory")
     commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
     return parser
 
@@ -36,6 +37,25 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         config = load_config(root)
         runtime = Runtime(root, config)
+        if args.command == "probe":
+            from .providers.detection import detect_antigravity, detect_claude
+
+            manifests = (detect_claude(), detect_antigravity())
+            reports = []
+            for manifest in manifests:
+                persisted = runtime.store.save_capability_manifest(manifest.to_dict())
+                runtime.capabilities.register(manifest, replace=True)
+                reports.append({
+                    "provider": manifest.provider_id,
+                    "version": manifest.provider_version,
+                    "interface": manifest.primary_interface,
+                    "capabilities": len(manifest.capabilities),
+                    "verified_available": sum(item.executable for item in manifest.capabilities),
+                    "history_changed": persisted["changed"],
+                    "diagnostics": list(manifest.diagnostics),
+                })
+            print(json.dumps({"providers": reports}, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "supervise":
             asyncio.run(_supervise(runtime))
             return 0
