@@ -54,7 +54,8 @@ class Runtime:
     async def stop(self) -> Path:
         try:
             await self.supervisor.stop()
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            self.store.checkpoint()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             backup = self.backup_dir / f"runtime-{stamp}.sqlite3"
             return self.store.backup(backup)
         finally:
