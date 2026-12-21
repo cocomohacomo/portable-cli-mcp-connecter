@@ -8,6 +8,8 @@ import queue
 import signal
 import sys
 import threading
+import ctypes
+from ctypes import wintypes
 from typing import Any
 
 
@@ -17,6 +19,79 @@ def _read_commands(events: queue.Queue[str | None]) -> None:
             events.put(line)
     finally:
         events.put(None)
+
+
+def _create_windows_kill_job(pid: int):
+    """Return a kill-on-close Job Object owning pid and its descendants."""
+    if os.name != "nt":
+        return None
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class EXTENDED_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BASIC_LIMIT), ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    process_handle = None
+    try:
+        limits = EXTENDED_LIMIT()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        process_handle = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+        if not process_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel32.AssignProcessToJobObject(job, process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return job
+    except BaseException:
+        kernel32.CloseHandle(job)
+        raise
+    finally:
+        if process_handle:
+            kernel32.CloseHandle(process_handle)
+
+
+def _close_windows_job(job_handle) -> None:
+    if job_handle and os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(job_handle)
 
 
 async def _drain_stdout(reader: asyncio.StreamReader) -> None:
@@ -70,6 +145,7 @@ async def _main() -> int:
         return 70
     child = None
     stdout_drain: asyncio.Task | None = None
+    job_handle = None
     try:
         spec: dict[str, Any] = json.loads(first)
         argv = spec["argv"]
@@ -87,6 +163,9 @@ async def _main() -> int:
             stdout=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, **kwargs,
         )
+        if os.name == "nt":
+            # Fail closed if descendant ownership cannot be established.
+            job_handle = _create_windows_kill_job(child.pid)
         worker_ready = None
         if worker_mode:
             assert child.stdin is not None and child.stdout is not None
@@ -109,6 +188,7 @@ async def _main() -> int:
             await _stop_child(child, 1.0)
         if stdout_drain is not None:
             await asyncio.gather(stdout_drain, return_exceptions=True)
+        _close_windows_job(job_handle)
         print(json.dumps({"error": type(exc).__name__}), flush=True)
         return 71
 
@@ -122,9 +202,11 @@ async def _main() -> int:
             await _stop_child(child, grace)
             if stdout_drain is not None:
                 await asyncio.gather(stdout_drain, return_exceptions=True)
+            _close_windows_job(job_handle)
             return 0
     if stdout_drain is not None:
         await asyncio.gather(stdout_drain, return_exceptions=True)
+    _close_windows_job(job_handle)
     return int(child.returncode or 0)
 
 
