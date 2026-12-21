@@ -17,6 +17,12 @@ class GatewayAuthorizationError(PermissionError):
     """The caller is not authorized for the requested capability."""
 
 
+class MissingRequiredClientCapability(PermissionError):
+    def __init__(self, required_capabilities: dict[str, Any]) -> None:
+        super().__init__("Missing required client capability")
+        self.required_capabilities = required_capabilities
+
+
 Authorizer = Callable[[str, str], bool]
 EventPublisher = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -112,6 +118,7 @@ class MCPGatewayService:
         progress_token: str | int | float | None = None,
         stream: bool = False,
         event_publisher: EventPublisher | None = None,
+        client_capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not access_token:
             raise GatewayAuthorizationError("missing access token")

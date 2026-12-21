@@ -16,7 +16,7 @@ from collections import deque
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from .gateway import MCPGatewayService, GatewayAuthorizationError
+from .gateway import MCPGatewayService, GatewayAuthorizationError, MissingRequiredClientCapability
 
 
 class MCPHTTPError(RuntimeError):
@@ -56,7 +56,9 @@ def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: di
 def _mcp_tool_result(
     payload: Any, server_meta: dict[str, Any] | None = None, *, modern: bool = False
 ) -> dict[str, Any]:
-    if isinstance(payload, dict) and isinstance(payload.get("content"), list):
+    if isinstance(payload, dict) and (
+        isinstance(payload.get("content"), list) or payload.get("resultType") == "inputRequired"
+    ):
         result = dict(payload)
     else:
         value = payload if isinstance(payload, dict) else {"value": payload}
@@ -489,12 +491,32 @@ class MCPStreamableHTTPServer:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32602, "message": "params must be an object"}})
             return
-        meta = params.get("_meta", {})
+        meta = params.get("_meta")
         if not isinstance(meta, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32602, "message": "params._meta must be an object"}})
             return
         protocol_version = meta.get("io.modelcontextprotocol/protocolVersion")
+        client_capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
+        client_info = meta.get("io.modelcontextprotocol/clientInfo")
+        if not isinstance(protocol_version, str) or not protocol_version:
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32602, "message": "protocolVersion is required"}})
+            return
+        if not isinstance(client_capabilities, dict):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32602, "message": "clientCapabilities is required and must be an object"}})
+            return
+        if client_info is not None and (
+            not isinstance(client_info, dict)
+            or not isinstance(client_info.get("name"), str)
+            or not client_info.get("name")
+            or not isinstance(client_info.get("version"), str)
+            or not client_info.get("version")
+        ):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32602, "message": "clientInfo requires non-empty name and version strings"}})
+            return
         if headers.get("mcp-protocol-version") != protocol_version:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32020, "message": "HeaderMismatch: protocol version"}})
@@ -749,6 +771,7 @@ class MCPStreamableHTTPServer:
                 progress_token=progress_token,
                 stream=extension.get("stream", False),
                 event_publisher=publish if use_sse else None,
+                client_capabilities=client_capabilities,
             ))
             self._modern_tasks.add(task)
             task.add_done_callback(self._modern_tasks.discard)
@@ -778,6 +801,10 @@ class MCPStreamableHTTPServer:
                         payload = await task
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "result": _mcp_tool_result(payload, server_meta, modern=True)}
+                    except MissingRequiredClientCapability as exc:
+                        response = {"jsonrpc": "2.0", "id": rpc_id,
+                            "error": {"code": -32021, "message": str(exc),
+                                      "data": {"requiredCapabilities": exc.required_capabilities}}}
                     except (ValueError, TypeError) as exc:
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "error": {"code": -32602, "message": str(exc)[:300]}}
@@ -804,6 +831,12 @@ class MCPStreamableHTTPServer:
                 return
             try:
                 payload = await task
+            except MissingRequiredClientCapability as exc:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32021, "message": str(exc),
+                              "data": {"requiredCapabilities": exc.required_capabilities}}},
+                    {"MCP-Protocol-Version": "2026-07-28"})
+                return
             except (ValueError, TypeError) as exc:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": str(exc)[:300]}},

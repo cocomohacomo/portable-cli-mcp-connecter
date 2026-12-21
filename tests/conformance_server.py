@@ -5,6 +5,7 @@ import asyncio
 from typing import Any
 
 from portable_cli_mcp.http_transport import MCPStreamableHTTPServer
+from portable_cli_mcp.gateway import MissingRequiredClientCapability
 
 
 class ConformanceGateway:
@@ -26,6 +27,21 @@ class ConformanceGateway:
                 "name": "test_tool_with_progress",
                 "description": "Emit progress before returning a text result.",
                 "inputSchema": schema,
+            },
+            {
+                "name": "test_missing_capability",
+                "description": "Requires sampling client capability.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "test_streaming_elicitation",
+                "description": "Return an inputRequired result instead of an independent request.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "test_logging_tool",
+                "description": "Emit a log notification only when requested.",
+                "inputSchema": {"type": "object", "properties": {}},
             },
             {
                 "name": "test_tool_with_logging",
@@ -66,13 +82,37 @@ class ConformanceGateway:
                     "total": 1,
                 },
             })
-        if _capability == "test_tool_with_logging" and publisher is not None:
+        if _capability in ("test_tool_with_logging", "test_logging_tool") and publisher is not None:
             await publisher({
                 "jsonrpc": "2.0",
                 "method": "notifications/message",
                 "params": {"level": "info", "logger": "conformance", "data": "test log"},
             })
         raw = arguments.get("arguments", {})
+        client_capabilities = kwargs.get("client_capabilities") or {}
+        if _capability == "test_missing_capability" and "sampling" not in client_capabilities:
+            raise MissingRequiredClientCapability({"sampling": {}})
+        if _capability == "test_streaming_elicitation":
+            if "elicitation" not in client_capabilities:
+                raise MissingRequiredClientCapability({"elicitation": {}})
+            return {
+                "resultType": "inputRequired",
+                "inputRequests": {
+                    "user_name": {
+                        "method": "elicitation/create",
+                        "params": {
+                            "mode": "form",
+                            "message": "What is your name?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "required": ["name"],
+                            },
+                        },
+                    },
+                },
+                "requestState": "conformance-elicitation",
+            }
         if _capability == "test_error_handling":
             return {
                 "content": [{"type": "text", "text": "This tool intentionally returns an error for testing"}],
