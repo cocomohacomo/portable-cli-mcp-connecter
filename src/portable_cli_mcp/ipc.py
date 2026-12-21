@@ -179,7 +179,7 @@ class AuthenticatedIPCClient:
             raise TypeError("params must be an object")
         request_id = secrets.token_hex(16)
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port), self.timeout
+            asyncio.open_connection(self.host, self.port, limit=self.max_message_bytes + 1), self.timeout
         )
         try:
             writer.write(_encode_frame({
