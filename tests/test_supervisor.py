@@ -1,10 +1,12 @@
 import asyncio
 import json
 import sys
+import os
 import tempfile
 import unittest
 
 from portable_cli_mcp.supervisor import ChildSpec, Supervisor
+from portable_cli_mcp.guardian import _create_windows_kill_job, _close_windows_job
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -109,6 +111,26 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(supervisor.statuses[0].restart_count, 1)
         await supervisor.stop()
 
+
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Objects are Windows-only")
+    async def test_windows_job_close_terminates_assigned_worker(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        job = None
+        try:
+            job = _create_windows_kill_job(child.pid)
+            self.assertIsNotNone(job)
+            _close_windows_job(job)
+            job = None
+            await asyncio.wait_for(asyncio.to_thread(child.wait), timeout=5)
+            self.assertIsNotNone(child.returncode)
+        finally:
+            if job is not None:
+                _close_windows_job(job)
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 if __name__ == "__main__":
     unittest.main()
