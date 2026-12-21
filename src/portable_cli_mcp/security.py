@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from .store import redact_sensitive
+
 
 class SecurityError(RuntimeError):
     pass
@@ -71,11 +73,15 @@ class TokenBroker:
                     (row["expires_at"] is None or row["expires_at"] > time.time()))
 
     def authorize(self, token: str, scope: str) -> bool:
-        if not isinstance(scope, str) or not self.authenticate(token):
+        if not isinstance(token, str) or not token or not isinstance(scope, str):
             return False
         with self._connect() as db:
-            row = db.execute("SELECT scopes_json FROM access_tokens WHERE token_hash=?",
+            row = db.execute("SELECT scopes_json,expires_at,revoked_at FROM access_tokens WHERE token_hash=?",
                              (self._digest(token),)).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return False
+        if row["expires_at"] is not None and row["expires_at"] <= time.time():
+            return False
         scopes = json.loads(row["scopes_json"])
         return scope in scopes or "*" in scopes or any(
             granted.endswith(":*") and scope.startswith(granted[:-1]) for granted in scopes
@@ -116,7 +122,7 @@ class ApprovalBroker:
         now = time.time()
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,NULL,NULL)",
-                       (approval_id, provider, request_id, json.dumps(details, ensure_ascii=False),
+                       (approval_id, provider, request_id, json.dumps(redact_sensitive(details), ensure_ascii=False),
                         "pending", now, now + timeout))
         deadline = now + timeout
         while time.time() < deadline:
