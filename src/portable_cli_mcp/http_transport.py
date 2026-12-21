@@ -879,11 +879,22 @@ class MCPStreamableHTTPServer:
                 )
                 return
             host_header = headers.get("host", "").lower()
-            allowed_hosts = {"localhost", "127.0.0.1", "[::1]"}
-            if host_header and not any(
-                host_header == item or host_header.startswith(item + ":")
-                for item in allowed_hosts
-            ):
+            try:
+                parsed_host = urlsplit("//" + host_header)
+                host_name = parsed_host.hostname
+                _host_port = parsed_host.port
+                valid_host = (
+                    bool(host_header)
+                    and host_name in {"localhost", "127.0.0.1", "::1"}
+                    and parsed_host.username is None
+                    and parsed_host.password is None
+                    and not parsed_host.path
+                    and not parsed_host.query
+                    and not parsed_host.fragment
+                )
+            except ValueError:
+                valid_host = False
+            if not valid_host:
                 await self._response(writer, 400, {"error": "invalid Host header"})
                 return
             origin = headers.get("origin")
