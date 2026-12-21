@@ -47,7 +47,7 @@ and exits without Guardian having to kill it.
 
 - Fixed an unreachable native-stream branch in `MCPGatewayService.call_tool`: provider streaming now executes only when the explicit stream extension is enabled and a progress token is present. Normal calls remain on invoke/result.
 - Claude Agent SDK now exposes its public session helpers through adapter operations: list, metadata, transcript messages, fork, delete, rename, tag, subagent list, and subagent transcript. Synchronous SDK helpers run via `asyncio.to_thread`; arguments are validated and session data is returned through the durable adapter result.
-- Antigravity ACP now retains negotiated `agentCapabilities`. Session list, load, fork, resume, and close are guarded by the corresponding advertised capability; unsupported methods fail closed rather than being guessed.
+- Antigravity ACP now retains negotiated `agentCapabilities`. Session list, load, fork, resume, close, delete, and set-title are guarded by the corresponding advertised capability; unsupported methods fail closed rather than being guessed.
 - ACP server-to-client JSON-RPC requests are handled separately from notifications and are no longer incorrectly inserted into the session update queue.
 - Added fake SDK tests for Claude session list/fork/metadata/messages/delete and ACP fake-server tests for negotiated list/resume/close/fork behavior.
 
@@ -117,7 +117,7 @@ and exits without Guardian having to kill it.
 2. [partial] Perform native handshake and behavior probes.
 3. [done] Publish only individually verified capabilities as AVAILABLE.
 4. [partial] Claude public SDK session listing, metadata, transcript, fork, delete, rename, tag, and subagent helpers are now exposed; finish permissions, hooks, tools, and MCP controls.
-5. [partial] Antigravity ACP session list/load/fork/resume/close are capability-gated; finish filesystem, terminal, elicitation, and complete permission/cancellation mapping.
+5. [partial] Antigravity ACP session list/load/fork/resume/close/delete/set-title are capability-gated; finish filesystem, terminal, elicitation, and complete permission/cancellation mapping.
 6. Maintain a per-provider parity matrix with explicit unsupported/TUI-only entries.
 
 ### Batch D: release hardening
