@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import hashlib
 from typing import Any, Callable, Mapping
 
 from .adapter import AdapterRequest
@@ -18,9 +19,47 @@ Authorizer = Callable[[str, str], bool]
 
 def _tool_name(provider_id: str, capability_id: str) -> str:
     value = f"{provider_id}__{capability_id}".replace(".", "__").replace("-", "_")
+    if len(value) > 128:
+        suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+        value = value[:111] + "_" + suffix
     if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", value):
         raise ValueError("provider/capability ID cannot be represented as an MCP tool name")
     return value
+
+
+def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "arguments") -> None:
+    expected = schema.get("type")
+    types = expected if isinstance(expected, list) else [expected]
+    checks = {
+        "object": lambda item: isinstance(item, Mapping),
+        "array": lambda item: isinstance(item, list),
+        "string": lambda item: isinstance(item, str),
+        "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
+        "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
+        "boolean": lambda item: isinstance(item, bool),
+        "null": lambda item: item is None,
+    }
+    if expected is not None and not any(checks.get(kind, lambda _: False)(value) for kind in types):
+        raise ValueError(f"{path} must match JSON Schema type {expected}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path} is not an allowed value")
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            raise ValueError(f"{path} is shorter than minLength")
+        if len(value) > schema.get("maxLength", float("inf")):
+            raise ValueError(f"{path} exceeds maxLength")
+    if isinstance(value, Mapping):
+        for key in schema.get("required", []):
+            if key not in value:
+                raise ValueError(f"{path}.{key} is required")
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            extra = set(value) - set(properties)
+            if extra:
+                raise ValueError(f"{path} contains unsupported properties: {', '.join(sorted(extra))}")
+        for key, item in value.items():
+            if key in properties:
+                _validate_schema(item, properties[key], f"{path}.{key}")
 
 
 class MCPGatewayService:
@@ -90,6 +129,7 @@ class MCPGatewayService:
         payload = arguments.get("arguments")
         if not isinstance(payload, Mapping):
             raise ValueError("arguments must be an object")
+        _validate_schema(payload, capability.input_schema)
         request = AdapterRequest(
             request_id=request_id,
             operation=capability.capability_id,
