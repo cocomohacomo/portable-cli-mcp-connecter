@@ -104,9 +104,16 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.host = AdapterHost(store=self.store)
         await self.host.start_adapter(self.adapter)
         self.bridge = SessionEventBridge(self.store, self.host)
-        run, _, _ = await self.bridge.execute("fake", AdapterRequest("req-cancel", "session.send", {}))
-        self.assertEqual(run["state"], "succeeded")
-        self.assertEqual((await self.bridge.cancel("fake", "req-cancel"))["state"], "succeeded")
+        run, _ = self.store.create_run("req-cancel", "fake", {
+            "operation": "session.send", "payload": {}, "session_id": None,
+            "deadline": None, "idempotency_key": None,
+        })
+        self.store.transition(run["run_id"], "persisted")
+        self.store.transition(run["run_id"], "starting")
+        self.store.transition(run["run_id"], "running")
+        cancelled = await self.bridge.cancel("fake", "req-cancel")
+        self.assertEqual(cancelled["state"], "unknown")
+        self.assertEqual(cancelled["error_code"], "cancellation_unconfirmed")
 
     def _run_id(self, request_id):
         with self.store._connection() as db:
