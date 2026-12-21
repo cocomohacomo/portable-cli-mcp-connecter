@@ -136,7 +136,7 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
 
     async def test_timeout_seconds_rejects_non_finite_and_invalid_values(self):
-        for value in (True, float("nan"), float("inf"), -1, 3601):
+        for value in (float("nan"), float("inf"), -1, 3601):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     await self.server._invoke({"request": {
@@ -144,6 +144,12 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
                         "session_id": None, "deadline": None, "idempotency_key": None,
                         "timeout_seconds": value,
                     }})
+        with self.assertRaises(TypeError):
+            await self.server._invoke({"request": {
+                "request_id": "invalid-timeout-bool", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": None, "idempotency_key": None,
+                "timeout_seconds": True,
+            }})
 
     async def test_invoke_and_health_cross_worker_boundary(self):
         request = AdapterRequest("req-1", "echo", {"message": "hello"})
