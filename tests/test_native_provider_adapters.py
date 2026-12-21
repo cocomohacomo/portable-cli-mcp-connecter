@@ -109,10 +109,12 @@ class NativeAdapterTests(unittest.TestCase):
                 " m=json.loads(line); method=m.get('method'); result={}\\n"
                 " if method=='initialize': result={'agentInfo':{'name':'fake-agy','version':'1'},"
                 "'agentCapabilities':{'loadSession':True,'sessionCapabilities':"
-                "{'list':{},'resume':{},'close':{},'fork':{}}}}\\n"
+                "{'list':{},'resume':{},'close':{},'fork':{},'delete':{},'title':{}}}}\\n"
                 " elif method=='session/list': result={'sessions':[{'sessionId':'s1'}]}\\n"
                 " elif method=='session/resume': result={'resumed':True}\\n"
                 " elif method=='session/close': result={}\\n"
+                " elif method=='session/delete': result={}\\n"
+                " elif method=='session/set_title': result={'title':m['params']['title']}\\n"
                 " elif method=='session/fork': result={'sessionId':'s2'}\\n"
                 " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\\n"
             )
@@ -132,6 +134,14 @@ class NativeAdapterTests(unittest.TestCase):
                     "close", "session.close", {"session_id": "s1"}
                 ))
                 self.assertEqual(closed.status, "completed")
+                deleted = await adapter.invoke(AdapterRequest(
+                    "delete", "session.delete", {"session_id": "s1"}
+                ))
+                self.assertTrue(deleted.payload["deleted"])
+                renamed = await adapter.invoke(AdapterRequest(
+                    "rename", "session.set_title", {"session_id": "s1", "title": "new title"}
+                ))
+                self.assertEqual(renamed.payload["title"], "new title")
                 forked = await adapter.invoke(AdapterRequest(
                     "fork", "session.fork", {"session_id": "s1"}
                 ))
