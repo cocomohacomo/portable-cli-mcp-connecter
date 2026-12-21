@@ -35,8 +35,10 @@ Configured workers start live provider adapters, but all discovered capability
 entries remain UNKNOWN until operation-specific behavioral verification. Worker
 restart is intentionally disabled in this batch: after an unexpected exit the
 provider becomes unavailable rather than silently replacing the generation.
-Automatic proxy reattachment and in-flight UNKNOWN reconciliation are still
-required. Windows process-tree cleanup remains best-effort pending Job Objects.
+Automatic proxy reattachment is intentionally deferred: workers use a zero-restart
+budget in this batch. Runtime now removes a provider from AdapterHost and marks
+only that provider's active ledger runs UNKNOWN when its worker exits. Windows
+process-tree cleanup remains best-effort pending Job Objects.
 
 ## Residual work register
 
@@ -70,8 +72,8 @@ required. Windows process-tree cleanup remains best-effort pending Job Objects.
 4. [done] Add worker-generation identity to every RPC request and response.
 5. [done] Route invoke, stream, cancel, health and close through that proxy API.
 6. [partial] Apply bounded stream leases, bounded concurrency, backpressure, and request correlation; end-to-end deadline propagation still needs launcher integration.
-7. Mark all in-flight requests UNKNOWN when worker death makes the outcome
-   uncertain. Never automatically replay non-idempotent operations.
+7. [done] Mark the affected provider's in-flight ledger runs UNKNOWN on worker death.
+   Never automatically replay non-idempotent operations.
 8. Add fault injection for abrupt exit, delayed response, duplicate response,
    stale generation, malformed frame, and consumer disconnect.
 
