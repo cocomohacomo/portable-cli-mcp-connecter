@@ -60,9 +60,8 @@ class ConformanceGateway:
                     "type": "object",
                     "properties": {
                         "region": {"type": "string", "x-mcp-header": "Region"},
-                        "text": {"type": "string"},
                     },
-                    "required": ["region", "text"],
+                    "required": ["region"],
                 },
             },
         ]
@@ -112,6 +111,11 @@ class ConformanceGateway:
                     },
                 },
                 "requestState": "conformance-elicitation",
+            }
+        if _capability == "test_custom_header":
+            return {
+                "content": [{"type": "text", "text": f"region={raw.get('region', '<none>')}"}],
+                "isError": False,
             }
         if _capability == "test_error_handling":
             return {
