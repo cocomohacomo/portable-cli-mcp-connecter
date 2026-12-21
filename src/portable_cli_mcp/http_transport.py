@@ -301,6 +301,8 @@ class MCPStreamableHTTPServer:
                 self._sessions.pop(session, None)
                 self._events.pop(session, None)
                 self._session_event_ids.pop(session, None)
+                async with self._event_condition:
+                    self._event_condition.notify_all()
                 await self._response(writer, 200)
                 return
 
