@@ -5,6 +5,8 @@ import unittest
 from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.worker_rpc import AdapterWorkerRPCProxy, AdapterWorkerRPCServer
+from portable_cli_mcp.worker_protocol import WorkerIdentity
+from portable_cli_mcp.ipc import IPCError
 
 
 class FakeAdapter:
@@ -52,7 +54,7 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.adapter = FakeAdapter()
         self.secret = secrets.token_urlsafe(32)
-        self.server = AdapterWorkerRPCServer(self.adapter, self.secret)
+        self.server = AdapterWorkerRPCServer(self.adapter, self.secret, stream_idle_timeout=1.0)
         port = await self.server.start()
         self.proxy = AdapterWorkerRPCProxy("fake", "127.0.0.1", port, self.secret)
         await self.proxy.detect_capabilities()
@@ -73,6 +75,30 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         request = AdapterRequest("req-2", "echo", {})
         events = [event async for event in self.proxy.stream(request)]
         self.assertEqual([event.sequence for event in events], [0, 1, 2])
+
+
+    async def test_worker_generation_is_pinned_and_stale_generation_rejected(self):
+        identity = self.proxy._identity
+        self.assertIsNotNone(identity)
+        self.proxy._identity = WorkerIdentity(
+            identity.provider_id, identity.pid, "stale-generation"
+        )
+        with self.assertRaises(IPCError):
+            await self.proxy.health()
+
+    async def test_abandoned_stream_expires_and_releases_worker_slot(self):
+        opened = await self.proxy._call(
+            "adapter.stream.open",
+            {"request": {
+                "request_id": "abandoned", "operation": "echo", "payload": {},
+                "session_id": None, "deadline": None, "idempotency_key": None,
+                "timeout_seconds": None,
+            }},
+        )
+        self.assertIn(opened["stream_id"], self.server._streams)
+        await asyncio.sleep(1.5)
+        self.assertNotIn(opened["stream_id"], self.server._streams)
+        self.assertEqual(self.server._stream_slots._value, self.server.max_streams)
 
     async def test_cancel_is_forwarded(self):
         self.assertTrue(await self.proxy.cancel("req-3"))
