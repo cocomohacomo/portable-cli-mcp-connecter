@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import unittest
 
@@ -15,6 +16,25 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(supervisor.statuses[0].pid)
         await supervisor.stop()
         self.assertEqual(supervisor.statuses[0].state, "stopped")
+
+    async def test_guardian_reaps_child_when_supervisor_pipe_closes(self):
+        guardian = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "portable_cli_mcp.guardian",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert guardian.stdin is not None and guardian.stdout is not None
+        guardian.stdin.write((json.dumps({
+            "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+            "shutdown_grace_seconds": 1,
+        }) + "\\n").encode())
+        await guardian.stdin.drain()
+        ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
+        self.assertTrue(ready["ready"])
+        guardian.stdin.close()
+        await asyncio.wait_for(guardian.wait(), timeout=5)
+        self.assertEqual(guardian.returncode, 0)
 
     async def test_restart_budget_is_bounded(self):
         supervisor = Supervisor([
