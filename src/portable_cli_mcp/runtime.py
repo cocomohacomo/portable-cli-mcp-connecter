@@ -53,14 +53,29 @@ class Runtime:
             self._started = True
         except BaseException:
             try:
-                await self.supervisor.stop()
+                await self.adapter_host.close()
             finally:
-                self.instance_lock.release()
+                try:
+                    await self.supervisor.stop()
+                finally:
+                    self.instance_lock.release()
             raise
 
     async def stop(self) -> Path:
         try:
-            await self.supervisor.stop()
+            shutdown_errors = []
+            try:
+                await self.adapter_host.close()
+            except BaseException as exc:
+                shutdown_errors.append(exc)
+            try:
+                await self.supervisor.stop()
+            except BaseException as exc:
+                shutdown_errors.append(exc)
+            if shutdown_errors:
+                raise RuntimeError(
+                    f"{len(shutdown_errors)} runtime component(s) failed to stop"
+                ) from shutdown_errors[0]
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             backup = self.backup_dir / f"runtime-{stamp}.sqlite3"
             backup = self.store.backup(backup)
