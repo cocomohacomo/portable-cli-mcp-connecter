@@ -123,11 +123,17 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
-    async def test_2026_rejects_legacy_get_and_missing_name_header(self):
-        _, writer, status, _ = await self.request(
-            "GET", session="not-used", accept="text/event-stream"
-        )
-        self.assertEqual(status, 404)
+    async def test_2026_rejects_get_transport(self):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write((
+            f"GET /mcp HTTP/1.1\\r\\nHost: 127.0.0.1:{self.port}\\r\\n"
+            "Authorization: Bearer test-token\\r\\n"
+            "MCP-Protocol-Version: 2026-07-28\\r\\n"
+            "Accept: application/json, text/event-stream\\r\\n\\r\\n"
+        ).encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 3)
+        self.assertEqual(int(head.split(b" ", 2)[1]), 405)
         writer.close()
         await writer.wait_closed()
 

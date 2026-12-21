@@ -393,6 +393,11 @@ class MCPStreamableHTTPServer:
                 )
                 return
             token = auth[7:].strip()
+            if headers.get("mcp-protocol-version") == "2026-07-28" and method != "POST":
+                await self._response(writer, 405,
+                    {"error": "2026-07-28 Streamable HTTP requires POST"},
+                    {"Allow": "POST"})
+                return
             if not self.token_validator(token):
                 await self._response(
                     writer, 401, {"error": "invalid or expired bearer token"},
