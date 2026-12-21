@@ -61,8 +61,8 @@ class AuthenticatedIPCServer:
             raise ValueError("IPC must bind to loopback")
         if not isinstance(secret, str) or len(secret) < 32:
             raise ValueError("IPC secret must contain at least 32 characters")
-        if not 1024 <= max_message_bytes <= 16_000_000:
-            raise ValueError("max_message_bytes must be between 1024 and 16000000")
+        if not 64 <= max_message_bytes <= 16_000_000:
+            raise ValueError("max_message_bytes must be between 64 and 16000000")
         if not 1 <= max_connections <= 1024:
             raise ValueError("max_connections must be between 1 and 1024")
         if any(not isinstance(name, str) or not name for name in handlers):
