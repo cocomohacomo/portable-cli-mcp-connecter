@@ -3,9 +3,22 @@ import unittest
 from pathlib import Path
 
 from portable_cli_mcp.runtime import Runtime
+from portable_cli_mcp.instance_lock import InstanceAlreadyRunning
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_second_runtime_cannot_take_over_active_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = Runtime(root)
+            second = Runtime(root)
+            await first.start()
+            try:
+                with self.assertRaises(InstanceAlreadyRunning):
+                    await second.start()
+            finally:
+                await first.stop()
+
     async def test_start_recovers_uncertain_runs_and_stop_backs_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
