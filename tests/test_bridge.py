@@ -165,6 +165,45 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertTrue(created)
 
+
+    async def test_cancelled_queued_request_never_starts_after_slot_opens(self):
+        await self.host.close()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class QueuedAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.started_requests = []
+
+            async def invoke(self, request):
+                self.started_requests.append(request.request_id)
+                if request.request_id == "req-first":
+                    started.set()
+                    await release.wait()
+                return await super().invoke(request)
+
+        adapter = QueuedAdapter()
+        self.host = AdapterHost(store=self.store, max_concurrency=1)
+        await self.host.start_adapter(adapter)
+        self.bridge = SessionEventBridge(self.store, self.host)
+        first = asyncio.create_task(self.bridge.execute(
+            "fake", AdapterRequest("req-first", "session.send", {})
+        ))
+        await started.wait()
+        queued = asyncio.create_task(self.bridge.execute(
+            "fake", AdapterRequest("req-queued", "session.send", {})
+        ))
+        await asyncio.sleep(0.01)
+        cancelled = await self.bridge.cancel("fake", "req-queued")
+        self.assertEqual(cancelled["state"], "cancelled")
+        release.set()
+        await first
+        with self.assertRaises(Exception):
+            await queued
+        self.assertEqual(adapter.started_requests, ["req-first"])
+        self.assertEqual(self.store.get_run(self._run_id("req-queued"))["state"], "cancelled")
+
     def _run_id(self, request_id):
         with self.store._connection() as db:
             row = db.execute("SELECT run_id FROM runs WHERE request_id=?", (request_id,)).fetchone()
