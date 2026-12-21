@@ -508,9 +508,17 @@ class MCPStreamableHTTPServer:
                 "cacheScope": "private",
             }
         elif method_name == "tools/list":
+            tools = self.gateway.list_tools(token)
+            valid_tools = []
+            for tool in tools:
+                try:
+                    _mcp_header_parameters(tool.get("inputSchema", {}))
+                except ValueError:
+                    continue
+                valid_tools.append(tool)
             result = {
                 "resultType": "complete",
-                "tools": self.gateway.list_tools(token),
+                "tools": valid_tools,
                 "_meta": server_meta,
                 "ttlMs": 0,
                 "cacheScope": "private",
@@ -607,6 +615,24 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32602, "message": "arguments must be an object"}})
                 return
+            tool_definition = next(
+                (item for item in self.gateway.list_tools(token) if item.get("name") == tool_name),
+                None,
+            )
+            if tool_definition is not None:
+                raw_for_headers = (
+                    arguments.get("arguments")
+                    if "request_id" in arguments and isinstance(arguments.get("arguments"), dict)
+                    else arguments
+                )
+                try:
+                    _validate_mcp_parameter_headers(
+                        tool_definition.get("inputSchema", {}), raw_for_headers, headers
+                    )
+                except ValueError as exc:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                        "error": {"code": -32020, "message": str(exc)[:300]}})
+                    return
             if "request_id" in arguments and "arguments" in arguments:
                 gateway_arguments = arguments
                 request_id = gateway_arguments.get("request_id")
