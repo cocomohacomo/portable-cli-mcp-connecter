@@ -899,10 +899,21 @@ class MCPStreamableHTTPServer:
                 return
             origin = headers.get("origin")
             if origin:
-                parsed_origin = urlsplit(origin)
-                if parsed_origin.scheme not in ("http", "https") or parsed_origin.hostname not in (
-                    "localhost", "127.0.0.1", "::1"
-                ):
+                try:
+                    parsed_origin = urlsplit(origin)
+                    _origin_port = parsed_origin.port
+                    valid_origin = (
+                        parsed_origin.scheme in ("http", "https")
+                        and parsed_origin.hostname in ("localhost", "127.0.0.1", "::1")
+                        and parsed_origin.username is None
+                        and parsed_origin.password is None
+                        and not parsed_origin.path
+                        and not parsed_origin.query
+                        and not parsed_origin.fragment
+                    )
+                except ValueError:
+                    valid_origin = False
+                if not valid_origin:
                     await self._response(writer, 403, {"error": "Origin not allowed"})
                     return
 
