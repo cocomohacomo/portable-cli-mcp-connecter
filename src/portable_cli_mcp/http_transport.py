@@ -41,7 +41,7 @@ class MCPStreamableHTTPServer:
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
-        self._events: deque[tuple[int, str, dict[str, Any]]] = deque(maxlen=512)
+        self._events: deque[tuple[int, str, str, dict[str, Any]]] = deque(maxlen=512)
         self._event_id = 0
         self._event_condition = asyncio.Condition()
         self._sse_writers: set[asyncio.StreamWriter] = set()
@@ -67,12 +67,14 @@ class MCPStreamableHTTPServer:
             writer.close()
         self._sse_writers.clear()
 
-    async def publish_event(self, message: dict[str, Any], *, token: str) -> int:
+    async def publish_event(self, message: dict[str, Any], *, token: str, session_id: str) -> int:
         """Publish a JSON-RPC message to one bearer identity and its replay buffer."""
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             raise ValueError("SSE event must be a JSON-RPC 2.0 object")
         if not isinstance(token, str) or not self.token_validator(token):
             raise ValueError("valid bearer token is required to publish an SSE event")
+        if not isinstance(session_id, str) or not session_id or self._sessions.get(session_id) != hashlib.sha256(token.encode()).hexdigest():
+            raise ValueError("valid MCP session is required to publish an SSE event")
         encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > self.max_body_bytes:
             raise ValueError("SSE event exceeds configured size limit")
@@ -80,7 +82,7 @@ class MCPStreamableHTTPServer:
         async with self._event_condition:
             self._event_id += 1
             event_id = self._event_id
-            self._events.append((event_id, token_digest, dict(message)))
+            self._events.append((event_id, token_digest, session_id, dict(message)))
             self._event_condition.notify_all()
             return event_id
 
@@ -89,6 +91,7 @@ class MCPStreamableHTTPServer:
         writer: asyncio.StreamWriter,
         last_event_id: int,
         token_digest: str,
+        session_id: str,
     ) -> None:
         self._sse_writers.add(writer)
         cursor = last_event_id
@@ -106,8 +109,8 @@ class MCPStreamableHTTPServer:
             while not writer.is_closing():
                 async with self._event_condition:
                     visible = [
-                        event_id for event_id, audience, _ in self._events
-                        if audience == token_digest
+                        event_id for event_id, audience, audience_session, _ in self._events
+                        if audience == token_digest and audience_session == session_id
                     ]
                     if visible and cursor < visible[0] - 1:
                         writer.write(b'event: reset\ndata: {"reason":"replay_window_expired"}\n\n')
@@ -115,8 +118,8 @@ class MCPStreamableHTTPServer:
                         return
                     pending = [
                         (event_id, message)
-                        for event_id, audience, message in self._events
-                        if audience == token_digest and event_id > cursor
+                        for event_id, audience, audience_session, message in self._events
+                        if audience == token_digest and audience_session == session_id and event_id > cursor
                     ]
                     if not pending:
                         try:
@@ -126,8 +129,8 @@ class MCPStreamableHTTPServer:
                         else:
                             pending = [
                                 (event_id, message)
-                                for event_id, audience, message in self._events
-                                if audience == token_digest and event_id > cursor
+                                for event_id, audience, audience_session, message in self._events
+                                if audience == token_digest and audience_session == session_id and event_id > cursor
                             ]
                 if not pending:
                     writer.write(b": keep-alive\n\n")
@@ -277,11 +280,11 @@ class MCPStreamableHTTPServer:
                 if last_event_id < 0:
                     await self._response(writer, 400, {"error": "invalid Last-Event-ID"})
                     return
-                visible = [event_id for event_id, audience, _ in self._events if audience == token_digest]
+                visible = [event_id for event_id, audience, audience_session, _ in self._events if audience == token_digest and audience_session == session]
                 if visible and last_event_id < visible[0] - 1:
                     await self._response(writer, 409, {"error": "event replay window expired"})
                     return
-                await self._sse_stream(writer, last_event_id, token_digest)
+                await self._sse_stream(writer, last_event_id, token_digest, session)
                 return
 
             if method == "DELETE":
@@ -355,8 +358,18 @@ class MCPStreamableHTTPServer:
                     raise ValueError("invalid tool name")
                 provider, capability = name.split("__", 1)
                 capability = capability.replace("__", ".")
+                meta = params.get("_meta") or {}
+                if not isinstance(meta, dict):
+                    raise ValueError("tools/call _meta must be an object")
+                progress_token = meta.get("progressToken")
+                async def publish_to_session(notification: dict[str, Any]) -> None:
+                    await self.publish_event(
+                        notification, token=token, session_id=session or ""
+                    )
                 payload = await self.gateway.call_tool(
-                    token, provider, capability, params.get("arguments") or {}
+                    token, provider, capability, params.get("arguments") or {},
+                    progress_token=progress_token,
+                    event_publisher=publish_to_session if progress_token is not None else None,
                 )
                 result = {
                     "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
