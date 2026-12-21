@@ -40,6 +40,16 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(inserted_again)
         self.assertEqual(first["sequence"], second["sequence"])
 
+    def test_event_payload_redacts_credentials(self):
+        run, _ = self.store.create_run("req-redact", "claude", {})
+        event, _ = self.store.append_event(
+            run["run_id"], "evt-redact", "provider.output",
+            {"Authorization": "Bearer abc.def.ghi", "message": "key sk-12345678901234567890"},
+        )
+        self.assertIn("[REDACTED]", event["payload_json"])
+        self.assertNotIn("abc.def.ghi", event["payload_json"])
+        self.assertNotIn("sk-12345678901234567890", event["payload_json"])
+
     def test_restart_marks_active_run_unknown_without_replay(self):
         run, _ = self.store.create_run("req-4", "claude", {})
         self.store.transition(run["run_id"], "persisted")
