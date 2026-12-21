@@ -21,9 +21,12 @@ provider worker is connected or production-ready.
   and cancellation.
 
 The RPC service can be started around an already-constructed adapter, and the
-proxy can call it across the authenticated loopback IPC boundary. It is not yet
-launched automatically by Guardian/Supervisor or configured by Runtime. The
-process lifecycle and provider adapter construction are still separate tasks.
+proxy can call it across the authenticated loopback IPC boundary. The proxy now
+pins every call to the worker generation learned at handshake, and abandoned
+streams are reclaimed after their idle lease. It is still not launched
+automatically by Guardian/Supervisor or configured by Runtime. The process
+launcher, secure secret handoff, Guardian readiness protocol, and provider
+adapter construction remain separate integration tasks.
 
 ## Residual work register
 
@@ -54,9 +57,9 @@ process lifecycle and provider adapter construction are still separate tasks.
 1. Define worker launch configuration and ephemeral IPC secret handoff.
 2. Start the provider worker under Guardian and verify its hello/ready handshake.
 3. Register the proxy with AdapterHost from validated Runtime configuration.
-4. Add worker-generation identity to every RPC request and response.
-5. Route invoke, stream, cancel, health and close through that proxy.
-6. Apply deadlines, bounded concurrency, backpressure, and request correlation.
+4. [done] Add worker-generation identity to every RPC request and response.
+5. [done] Route invoke, stream, cancel, health and close through that proxy API.
+6. [partial] Apply bounded stream leases, bounded concurrency, backpressure, and request correlation; end-to-end deadline propagation still needs launcher integration.
 7. Mark all in-flight requests UNKNOWN when worker death makes the outcome
    uncertain. Never automatically replay non-idempotent operations.
 8. Add fault injection for abrupt exit, delayed response, duplicate response,
@@ -107,7 +110,7 @@ process lifecycle and provider adapter construction are still separate tasks.
 
 ## Validation status
 
-The worker protocol tests have been added but have not yet been executed in this
-GitHub-only editing pass. The current branch CI must complete before this batch
-is marked validated. Do not merge this branch until all required CI jobs pass
+Worker RPC tests now include generation mismatch and abandoned-stream cleanup
+coverage. The current branch CI must complete before this batch is marked
+validated. Do not merge this branch until all required CI jobs pass
 and the remaining integration boundaries are accurately represented in docs.
