@@ -69,7 +69,7 @@ def _mcp_tool_result(
         }
         if not modern:
             result["structuredContent"] = value
-    if modern:
+    if modern and result.get("resultType") != "inputRequired":
         result["resultType"] = "complete"
     if server_meta is not None:
         result.setdefault("_meta", server_meta)
