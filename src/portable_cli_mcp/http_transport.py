@@ -364,6 +364,12 @@ class MCPStreamableHTTPServer:
                 if not isinstance(meta, dict):
                     raise ValueError("tools/call _meta must be an object")
                 progress_token = meta.get("progressToken")
+                extension = meta.get("portable-cli-mcp") or {}
+                if not isinstance(extension, dict):
+                    raise ValueError("_meta.portable-cli-mcp must be an object")
+                stream_requested = extension.get("stream", False)
+                if not isinstance(stream_requested, bool):
+                    raise ValueError("_meta.portable-cli-mcp.stream must be a boolean")
                 async def publish_to_session(notification: dict[str, Any]) -> None:
                     await self.publish_event(
                         notification, token=token, session_id=session or ""
@@ -371,6 +377,7 @@ class MCPStreamableHTTPServer:
                 payload = await self.gateway.call_tool(
                     token, provider, capability, params.get("arguments") or {},
                     progress_token=progress_token,
+                    stream=stream_requested,
                     event_publisher=publish_to_session if progress_token is not None else None,
                 )
                 result = {
