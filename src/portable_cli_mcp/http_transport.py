@@ -528,7 +528,9 @@ class MCPStreamableHTTPServer:
             return
         if headers.get("mcp-protocol-version") != protocol_version:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                "error": {"code": -32020, "message": "HeaderMismatch: protocol version"}})
+                "error": {"code": -32020, "message": "HeaderMismatch: protocol version",
+                          "data": {"header": headers.get("mcp-protocol-version"),
+                                   "body": protocol_version}}})
             return
         if protocol_version != "2026-07-28":
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
