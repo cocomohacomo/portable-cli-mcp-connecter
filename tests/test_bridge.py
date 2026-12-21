@@ -17,6 +17,7 @@ class FakeAdapter:
         self.calls = 0
         self.fail = fail
         self.cancel_result = cancel_result
+        self.stream_calls = 0
 
     async def detect_capabilities(self):
         return ProviderCapabilities(
@@ -34,6 +35,7 @@ class FakeAdapter:
         return AdapterResult(request.request_id, "completed", {"text": "ok"}, "provider-session")
 
     async def stream(self, request):
+        self.stream_calls += 1
         yield AdapterEvent("provider-event-1", 0, "message.delta", {"text": "a"})
         yield AdapterEvent("provider-event-2", 1, "message.completed", {"text": "ab"})
 
@@ -86,7 +88,17 @@ class SessionEventBridgeTests(unittest.IsolatedAsyncioTestCase):
                          [event["sequence"] for event in streamed])
         self.assertEqual([event["event_type"] for event in events],
                          ["message.delta", "message.completed"])
+        self.assertEqual(events[0]["payload"]["payload"], {"text": "a"})
+        self.assertEqual(events[1]["payload"]["payload"], {"text": "ab"})
+        self.assertTrue(all("payload_json" not in event for event in events))
         self.assertLess(events[0]["sequence"], events[1]["sequence"])
+
+        replayed = [event async for event in self.bridge.stream("fake", request)]
+        self.assertEqual([event["event_id"] for event in replayed],
+                         [event["event_id"] for event in events])
+        self.assertEqual([event["payload"] for event in replayed],
+                         [event["payload"] for event in events])
+        self.assertEqual(self.adapter.stream_calls, 1)
 
     async def test_capability_manifest_is_persisted_on_adapter_start(self):
         latest = self.store.get_capability_manifest("fake")

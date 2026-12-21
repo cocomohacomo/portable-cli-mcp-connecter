@@ -51,6 +51,13 @@ and exits without Guardian having to kill it.
 - ACP server-to-client JSON-RPC requests are handled separately from notifications and are no longer incorrectly inserted into the session update queue.
 - Added fake SDK tests for Claude session list/fork/metadata/messages/delete and ACP fake-server tests for negotiated list/resume/close/fork behavior.
 
+## Event contract regression fix (implementation added; CI validation pending)
+
+- CI exposed a storage/API boundary defect: StateStore returns SQLite rows with serialized `payload_json`, while Gateway expected a normalized `payload` object.
+- SessionEventBridge now converts storage rows into a stable event contract with decoded object-valued payloads. Gateway no longer depends on SQLite serialization details.
+- First-run and replayed streams now share the same event shape. Replays return provider events only, not ledger lifecycle transitions.
+- Tests verify decoded payloads, storage-field isolation, stable replay IDs/payloads, and no duplicate provider execution.
+
 ## MCP Streamable HTTP SSE and provider event integration (implementation added; CI validation pending)
 
 - POST negotiates JSON or a single-message SSE response through `Accept`.
@@ -153,5 +160,4 @@ negotiation, per-session replay isolation, progress notification forwarding, and
 replay-window expiry. Bridge tests verify worker IPC failure becomes UNKNOWN;
 gateway tests verify provider stream notifications and terminal state publication. Native-provider fake tests cover Claude session helpers and negotiated Antigravity session lifecycle methods. Runtime/provider live-start tests still require installed Claude SDK
 or an authenticated Antigravity CLI. Current branch CI must complete before this
-batch is marked validated. Do not merge this branch until all required CI jobs pass.
-and the remaining integration boundaries are accurately represented in docs.
+batch is marked validated. Do not merge this branch until all required CI jobs pass and the remaining integration boundaries are accurately represented in docs.

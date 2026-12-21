@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, AsyncIterator
 
 from .adapter import AdapterEvent, AdapterHost, AdapterRequest, AdapterResult
@@ -11,6 +12,31 @@ from .ipc import IPCError
 
 class BridgeError(RuntimeError):
     """A request could not be safely admitted or completed."""
+
+
+def _public_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Convert a raw SQLite event row into the stable bridge event contract."""
+    serialized = event.get("payload_json")
+    if isinstance(serialized, str):
+        try:
+            payload = json.loads(serialized)
+        except (TypeError, ValueError) as exc:
+            raise BridgeError("stored event payload is not valid JSON") from exc
+    else:
+        payload = event.get("payload")
+    if not isinstance(payload, dict):
+        raise BridgeError("stored event payload must be a JSON object")
+    required = ("event_id", "run_id", "sequence", "event_type", "created_at")
+    if any(key not in event for key in required):
+        raise BridgeError("stored event is missing required metadata")
+    return {
+        "event_id": event["event_id"],
+        "run_id": event["run_id"],
+        "sequence": int(event["sequence"]),
+        "event_type": event["event_type"],
+        "created_at": event["created_at"],
+        "payload": payload,
+    }
 
 
 def _request_payload(request: AdapterRequest) -> dict[str, Any]:
@@ -90,8 +116,11 @@ class SessionEventBridge:
             request.request_id, provider_id, _request_payload(request)
         )
         if not created:
-            for event in self.store.get_events(run["run_id"]):
-                yield event
+            for stored_event in self.store.get_events(run["run_id"]):
+                event = _public_event(stored_event)
+                # Replays contain provider frames only, not internal ledger transitions.
+                if "provider_event_id" in event["payload"]:
+                    yield event
             return
         try:
             self.store.transition(run["run_id"], "persisted")
@@ -109,7 +138,7 @@ class SessionEventBridge:
                         "payload": dict(event.payload),
                     },
                 )
-                yield stored
+                yield _public_event(stored)
             current = self.store.get_run(run["run_id"])
             if current["state"] not in ("succeeded", "failed", "cancelled", "unknown"):
                 try:
