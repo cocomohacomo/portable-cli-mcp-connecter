@@ -87,6 +87,69 @@ def _create_windows_kill_job(pid: int):
             kernel32.CloseHandle(process_handle)
 
 
+def _resume_windows_primary_thread(pid: int) -> None:
+    """Resume the initial thread only after the process joins its Job Object."""
+    if os.name != "nt":
+        return
+
+    class THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(entry)
+        thread_ids: list[int] = []
+        ok = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                thread_ids.append(int(entry.th32ThreadID))
+            ok = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        if len(thread_ids) != 1:
+            raise RuntimeError(
+                f"expected one suspended primary thread for pid {pid}, found {len(thread_ids)}"
+            )
+        thread = kernel32.OpenThread(0x0002, False, thread_ids[0])
+        if not thread:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            previous_suspend_count = kernel32.ResumeThread(thread)
+            if previous_suspend_count == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if previous_suspend_count != 1:
+                raise RuntimeError(
+                    "unexpected primary-thread suspend count; refusing partial resume"
+                )
+        finally:
+            kernel32.CloseHandle(thread)
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
 def _close_windows_job(job_handle) -> None:
     if job_handle and os.name == "nt":
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -153,7 +216,11 @@ async def _main() -> int:
             raise ValueError("invalid argv")
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess = __import__("subprocess")
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_SUSPENDED", 0x00000004)
+            )
         else:
             kwargs["start_new_session"] = True
         worker_mode = "startup_payload" in spec
@@ -164,8 +231,10 @@ async def _main() -> int:
             stderr=asyncio.subprocess.DEVNULL, **kwargs,
         )
         if os.name == "nt":
-            # Fail closed if descendant ownership cannot be established.
+            # The primary thread is still suspended: assign it before provider
+            # code can execute or create descendants.
             job_handle = _create_windows_kill_job(child.pid)
+            _resume_windows_primary_thread(child.pid)
         worker_ready = None
         if worker_mode:
             assert child.stdin is not None and child.stdout is not None
