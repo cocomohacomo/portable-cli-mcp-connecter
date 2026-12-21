@@ -6,7 +6,7 @@ isolated provider workers. It intentionally contains no socket/process policy.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, ClassVar, Mapping
 import re
 
 
@@ -65,7 +65,7 @@ class WorkerEnvelope:
     identity: WorkerIdentity
     payload: Mapping[str, Any]
 
-    ALLOWED_KINDS = frozenset({
+    ALLOWED_KINDS: ClassVar[frozenset[str]] = frozenset({
         "hello", "ready", "invoke", "result", "stream_event",
         "cancel", "cancelled", "health", "health_result", "shutdown",
         "shutdown_ack", "error",
