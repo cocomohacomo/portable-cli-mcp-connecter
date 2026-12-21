@@ -114,7 +114,7 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(tools["result"]["tools"][0]["name"], "demo__session__send")
         status, _, _ = await self.request("POST", "/mcp",
-            {"Authorization":"Bearer secret","Mcp-Session-Id":session},
+            {"Authorization":"Bearer secret","Content-Type":"application/json","Mcp-Session-Id":session},
             {"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}})
         self.assertEqual(status, 200)
         status, _, _ = await self.request("POST", "/mcp",
