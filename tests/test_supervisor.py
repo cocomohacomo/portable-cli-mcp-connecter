@@ -28,7 +28,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         guardian.stdin.write((json.dumps({
             "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
             "shutdown_grace_seconds": 1,
-        }) + "\\n").encode())
+        }) + "\n").encode())
         await guardian.stdin.drain()
         ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
         self.assertTrue(ready["ready"])
