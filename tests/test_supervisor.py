@@ -1,0 +1,114 @@
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+
+from portable_cli_mcp.supervisor import ChildSpec, Supervisor
+
+
+class SupervisorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_starts_and_stops_child_without_shell(self):
+        supervisor = Supervisor([
+            ChildSpec(name="test-child", argv=(sys.executable, "-c", "import time; time.sleep(30)"))
+        ], shutdown_grace_seconds=1)
+        await supervisor.start()
+        self.assertEqual(supervisor.statuses[0].state, "running")
+        self.assertIsNotNone(supervisor.statuses[0].pid)
+        await supervisor.stop()
+        self.assertEqual(supervisor.statuses[0].state, "stopped")
+
+    async def test_guardian_reaps_child_when_supervisor_pipe_closes(self):
+        guardian = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "portable_cli_mcp.guardian",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert guardian.stdin is not None and guardian.stdout is not None
+        guardian.stdin.write((json.dumps({
+            "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+            "shutdown_grace_seconds": 1,
+        }) + "\n").encode())
+        await guardian.stdin.drain()
+        ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
+        self.assertTrue(ready["ready"])
+        guardian.stdin.close()
+        await asyncio.wait_for(guardian.wait(), timeout=5)
+        self.assertEqual(guardian.returncode, 0)
+
+
+    async def test_guardian_worker_startup_payload_and_readiness_are_pipe_delivered(self):
+        code = (
+            "import json,sys; cfg=json.loads(sys.stdin.readline()); "
+            "print(json.dumps({'ready': True, 'port': 43210, "
+            "'identity': {'provider_id': cfg['provider_id'], 'pid': 1, "
+            "'generation': 'test-generation', 'protocol_version': 1}}), flush=True); "
+            "sys.stdin.read()"
+        )
+        supervisor = Supervisor([
+            ChildSpec(
+                name="worker-test", argv=(sys.executable, "-c", code),
+                startup_payload={"provider_id": "fake", "ipc_secret": "x" * 48},
+                startup_timeout_seconds=5, max_restarts=0,
+            )
+        ], shutdown_grace_seconds=1)
+        await supervisor.start()
+        status = supervisor.statuses[0]
+        self.assertEqual(status.state, "running")
+        self.assertEqual(status.worker["port"], 43210)
+        self.assertEqual(status.worker["identity"]["provider_id"], "fake")
+        await supervisor.stop()
+        self.assertEqual(supervisor.statuses[0].state, "stopped")
+
+    async def test_guardian_drains_worker_stdout_after_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = directory + "/stdin-closed"
+            code = (
+                "import json,sys,pathlib; cfg=json.loads(sys.stdin.readline()); "
+                "print(json.dumps({'ready': True, 'port': 43210, "
+                "'identity': {'provider_id': cfg['provider_id'], 'pid': 1, "
+                "'generation': 'test-generation', 'protocol_version': 1}}), flush=True); "
+                "sys.stdout.write('x' * 2000000); sys.stdout.flush(); "
+                "sys.stdin.read(); pathlib.Path(" + repr(marker) + ").write_text('closed')"
+            )
+            guardian = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "portable_cli_mcp.guardian",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert guardian.stdin is not None and guardian.stdout is not None
+            guardian.stdin.write((json.dumps({
+                "argv": [sys.executable, "-c", code],
+                "startup_payload": {"provider_id": "fake", "ipc_secret": "x" * 48},
+                "startup_timeout": 5,
+                "shutdown_grace_seconds": 2,
+            }) + "\n").encode())
+            await guardian.stdin.drain()
+            ready = json.loads(await asyncio.wait_for(guardian.stdout.readline(), timeout=5))
+            self.assertTrue(ready["ready"])
+            guardian.stdin.write(b"STOP\n")
+            await guardian.stdin.drain()
+            await asyncio.wait_for(guardian.wait(), timeout=5)
+            self.assertEqual(guardian.returncode, 0)
+            with open(marker, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "closed")
+
+    async def test_restart_budget_is_bounded(self):
+        supervisor = Supervisor([
+            ChildSpec(name="short-lived", argv=(sys.executable, "-c", "raise SystemExit(7)"),
+                      max_restarts=1, backoff_base_seconds=0.01, backoff_max_seconds=0.01)
+        ])
+        await supervisor.start()
+        for _ in range(100):
+            if supervisor.statuses[0].state == "unavailable":
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(supervisor.statuses[0].state, "unavailable")
+        self.assertEqual(supervisor.statuses[0].restart_count, 1)
+        await supervisor.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

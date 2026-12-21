@@ -1,0 +1,132 @@
+"""Guardian process: reap a worker and its provider process tree on parent loss."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import signal
+import sys
+import threading
+from typing import Any
+
+
+def _read_commands(events: queue.Queue[str | None]) -> None:
+    try:
+        for line in sys.stdin:
+            events.put(line)
+    finally:
+        events.put(None)
+
+
+async def _drain_stdout(reader: asyncio.StreamReader) -> None:
+    """Continuously drain worker logs after consuming its readiness frame."""
+    while await reader.read(65536):
+        pass
+
+
+async def _stop_child(process: asyncio.subprocess.Process, grace: float) -> None:
+    if process.returncode is not None:
+        return
+    if process.stdin is not None:
+        process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=grace)
+        return
+    except TimeoutError:
+        pass
+    try:
+        if os.name == "nt":
+            process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=grace)
+    except TimeoutError:
+        try:
+            if os.name == "nt":
+                process.kill()
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+        await process.wait()
+
+
+async def _main() -> int:
+    events: queue.Queue[str | None] = queue.Queue()
+    threading.Thread(target=_read_commands, args=(events,), daemon=True).start()
+    first = None
+    received = False
+    while not received:
+        try:
+            first = events.get_nowait()
+            received = True
+        except queue.Empty:
+            await asyncio.sleep(0.02)
+    if first is None:
+        return 70
+    child = None
+    stdout_drain: asyncio.Task | None = None
+    try:
+        spec: dict[str, Any] = json.loads(first)
+        argv = spec["argv"]
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+            raise ValueError("invalid argv")
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        worker_mode = "startup_payload" in spec
+        child = await asyncio.create_subprocess_exec(
+            *argv, cwd=spec.get("cwd"), env=os.environ.copy(),
+            stdin=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **kwargs,
+        )
+        worker_ready = None
+        if worker_mode:
+            assert child.stdin is not None and child.stdout is not None
+            child.stdin.write((json.dumps(spec["startup_payload"], separators=(",", ":")) + "\n").encode())
+            await child.stdin.drain()
+            line = await asyncio.wait_for(child.stdout.readline(), timeout=float(spec.get("startup_timeout", 30)))
+            if not line or len(line) > 65536:
+                raise RuntimeError("worker readiness frame missing or oversized")
+            worker_ready = json.loads(line.decode("utf-8"))
+            if not isinstance(worker_ready, dict) or worker_ready.get("ready") is not True:
+                raise RuntimeError("worker failed readiness handshake")
+            # The first line is the readiness frame. Drain all subsequent stdout
+            # so SDK/provider diagnostics cannot fill the pipe and deadlock shutdown.
+            stdout_drain = asyncio.create_task(_drain_stdout(child.stdout))
+        grace = float(spec.get("shutdown_grace_seconds", 8.0))
+        print(json.dumps({"ready": True, "pid": child.pid, "worker": worker_ready},
+                         separators=(",", ":")), flush=True)
+    except Exception as exc:
+        if child is not None:
+            await _stop_child(child, 1.0)
+        if stdout_drain is not None:
+            await asyncio.gather(stdout_drain, return_exceptions=True)
+        print(json.dumps({"error": type(exc).__name__}), flush=True)
+        return 71
+
+    while child.returncode is None:
+        try:
+            command = events.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.05)
+            continue
+        if command is None or command.strip().upper() == "STOP":
+            await _stop_child(child, grace)
+            if stdout_drain is not None:
+                await asyncio.gather(stdout_drain, return_exceptions=True)
+            return 0
+    if stdout_drain is not None:
+        await asyncio.gather(stdout_drain, return_exceptions=True)
+    return int(child.returncode or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(_main()))
