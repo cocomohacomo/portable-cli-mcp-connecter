@@ -12,12 +12,13 @@
 - Duplicate stream requests do not republish historical events.
 - SSE observer failures do not abort an active provider operation.
 - Worker IPC failures now transition the run to UNKNOWN rather than FAILED when the remote outcome may be uncertain.
+- MCP `notifications/cancelled` is correlated with active tools/call requests by session and JSON-RPC request ID. The provider is asked to cancel first; only confirmed cancellation becomes CANCELLED, while ambiguous cancellation becomes UNKNOWN.
 - Provider Workers have a bounded three-restart budget. Runtime observes the new WorkerIdentity, drains/removes the previous proxy, marks interrupted provider runs UNKNOWN, and attaches a new generation-pinned proxy without replay.
 - Added tests for gateway streaming, normal progress semantics, per-session SSE isolation, HTTP progress delivery, Worker IPC UNKNOWN outcomes, and generation-pinned reattachment.
 
 ### Explicitly not complete
 
-- HTTP GET observer disconnect is not yet propagated into provider cancellation. Cancellation remains UNKNOWN unless the native adapter confirms it.
+- Raw HTTP GET observer disconnect is not treated as a cancellation request. MCP `notifications/cancelled` is implemented; cancellation remains UNKNOWN unless the native adapter confirms it.
 - Official MCP Streamable HTTP conformance suite and full hostile-input coverage remain pending.
 - Windows Job Objects, live authenticated Claude/Antigravity provider tests, and complete feature parity remain pending.
 - Current CI for the latest branch head must complete before this batch is considered validated.
