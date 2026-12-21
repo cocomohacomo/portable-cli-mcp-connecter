@@ -1,7 +1,94 @@
 # portable-cli-mcp-connecter
 
-## 仕様書
+USB上のCLIエージェントを安全に起動・管理し、MCP経由で公開するためのポータブルランタイムです。Claude CodeとGoogle Antigravity CLIの機能を、それぞれの公式プログラム連携インターフェースを通じて公開することを目指します。
 
-- [CLI機能調査・仕様追補 v0.2](docs/CLI_CAPABILITY_SPEC_v0.2.md)
+## 現在の実装状況
 
-本仕様では、Claude CodeはClaude Agent SDKを第一経路、Antigravity CLIはACPを第一経路とし、各CLIのヘッドレス実行を補完経路として扱います。機能マトリクス、MCP公開要件、権限・承認、機能同等性監査に加え、障害分離、認証情報のUSBポータビリティ、クラッシュ整合性、再接続・復旧、Fault Injectionを含む高信頼アーキテクチャを定義しています。
+初期基盤を実装中です。現段階で利用できるのは、ポータブルディレクトリ初期化、設定検証、SQLite状態台帳、要求IDによる重複受付防止、イベント順序・重複排除、Supervisorによる子プロセス管理、再起動後の不確実な実行の `unknown` 化、バックアップです。
+
+**MCP Gateway、Claude Agent SDK Adapter、Antigravity ACP Adapter、認証Broker、Tunnelはまだ未実装です。** 仕様上の完成機能と実装済み機能を混同しないでください。
+
+## 開発環境
+
+- Python 3.11以上
+- 追加ランタイム依存なし（初期基盤はPython標準ライブラリのみ）
+- Windows / macOS / LinuxをCI対象とする
+
+開発用インストール:
+
+```bash
+python -m pip install -e .
+```
+
+## クイックスタート
+
+作業用ディレクトリをポータブルルートとして初期化します。
+
+```bash
+portable-cli-mcp --root ./portable-runtime init
+portable-cli-mcp --root ./portable-runtime doctor
+portable-cli-mcp --root ./portable-runtime status
+```
+
+既定の構成では外部CLIを起動しません。CLIプロセスのSupervisorを試す場合は、`config/runtime.json` の `adapters` に、実行ファイルと引数を配列で指定します。シェル文字列は受け付けません。
+
+```json
+{
+  "schema_version": 1,
+  "max_parallel_adapters": 2,
+  "shutdown_grace_seconds": 8.0,
+  "store_busy_timeout_ms": 5000,
+  "data_dir": "data",
+  "log_dir": "logs",
+  "backup_dir": "backups",
+  "adapters": {
+    "example": ["python", "-m", "your_adapter"]
+  }
+}
+```
+
+Supervisorを起動するコマンド:
+
+```bash
+portable-cli-mcp --root ./portable-runtime supervise
+```
+
+終了時は子プロセスを段階的に停止し、状態DBのバックアップを `backups/` に作成します。子プロセスの引数に秘密情報を含めないでください。CLIの認証は各CLIの公式認証フローとホストOSのセキュアストレージを標準とします。
+
+## ポータブルルート構成
+
+```text
+portable-runtime/
+  config/       runtime.json（秘密情報を置かない）
+  data/         runtime.sqlite3（run/event台帳）
+  sessions/     provider session data（後続実装）
+  events/       event payloads（後続実装）
+  artifacts/    実行成果物（後続実装）
+  logs/         診断ログ（後続実装）
+  backups/      世代バックアップ
+```
+
+データベースはSQLite WALとFULL synchronousを使用します。USBメモリのファイルシステムによってWAL/flush/atomic renameの保証は異なるため、安全な取り外しを必須とし、突然の抜去に対する完全なデータ保全は保証しません。
+
+## テスト
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで実行します。
+
+## 仕様
+
+- [CLI機能調査・高信頼アーキテクチャ仕様](docs/CLI_CAPABILITY_SPEC_v0.2.md)
+
+仕様ではClaude CodeのAgent SDK、Antigravity CLIのACPを第一経路とし、各CLIのHeadless経路を補完として扱います。公式プログラム連携インターフェースで利用できる機能の同等性監査を目標とします。
+
+## セキュリティ上の注意
+
+- Tunnel URLだけを認証手段にしません。
+- 認証情報を設定ファイル、CLI引数、ログ、MCP応答へ保存・出力しません。
+- request_idが同じ要求は二重登録しません。同じIDで異なるpayloadを送ると拒否します。
+- Gateway再起動後に結果を照合できない実行は `unknown` とし、自動再実行しません。
+- 危険な権限回避モードを既定で有効にしません。
+- 本リポジトリの初期段階はMCPサーバとして完成していません。
