@@ -1,6 +1,6 @@
 # Implementation Batch 2026-12-22
 
-## Follow-on batch: provider event streaming and worker recovery
+## Follow-on batch: provider event streaming, worker recovery, and session parity
 
 ### Implemented in the current PR branch
 
@@ -15,6 +15,13 @@
 - MCP `notifications/cancelled` is correlated with active tools/call requests by session and JSON-RPC request ID. The provider is asked to cancel first; only confirmed cancellation becomes CANCELLED, while ambiguous cancellation becomes UNKNOWN.
 - Provider Workers have a bounded three-restart budget. Runtime observes the new WorkerIdentity, drains/removes the previous proxy, marks interrupted provider runs UNKNOWN, and attaches a new generation-pinned proxy without replay.
 - Added tests for gateway streaming, normal progress semantics, per-session SSE isolation, HTTP progress delivery, Worker IPC UNKNOWN outcomes, and generation-pinned reattachment.
+
+### Provider session parity and regression repair
+
+- Fixed the provider-stream branch indentation regression in `MCPGatewayService.call_tool`; explicit stream mode now reaches `SessionEventBridge.stream` while standard progress metadata retains invoke/result behavior.
+- Added Claude SDK public helper operations for session list, metadata, transcript messages, fork, delete, rename, tag, subagent list, and subagent transcript. Synchronous helpers run off the event loop.
+- Antigravity ACP now records negotiated agent capabilities and gates session list/load/fork/resume/close on the advertised v1 capabilities. ACP server requests no longer pollute the session notification queue.
+- Added fake SDK and ACP process tests for the above paths.
 
 ### Explicitly not complete
 
