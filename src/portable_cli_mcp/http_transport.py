@@ -42,8 +42,12 @@ class MCPStreamableHTTPServer:
             raise ValueError("max_body_bytes must be between 1024 and 16000000")
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
-        self.token_validator = token_validator or (lambda _token: False)
+        base_token_validator = token_validator or (lambda _token: False)
         self.allow_anonymous_loopback = bool(allow_anonymous_loopback)
+        self.token_validator = (
+            lambda value: value == "__anonymous_loopback__" or base_token_validator(value)
+            if self.allow_anonymous_loopback else base_token_validator(value)
+        )
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
         self._session_protocol_versions: dict[str, str] = {}
