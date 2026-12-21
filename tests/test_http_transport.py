@@ -1,0 +1,116 @@
+import asyncio
+import json
+import unittest
+
+from portable_cli_mcp.http_transport import MCPStreamableHTTPServer
+
+
+class FakeGateway:
+    def list_tools(self, _token):
+        return []
+
+    async def call_tool(self, _token, _provider, _capability, _arguments):
+        return {"ok": True}
+
+
+class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.server = MCPStreamableHTTPServer(
+            FakeGateway(), port=0, token_validator=lambda token: token == "test-token"
+        )
+        await self.server.start()
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        await self.server.close()
+
+    async def request(self, method, body=None, *, session=None, accept="application/json",
+                      last_event_id=None):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = b"" if body is None else json.dumps(body).encode("utf-8")
+        headers = [
+            f"{method} /mcp HTTP/1.1",
+            f"Host: 127.0.0.1:{self.port}",
+            "Authorization: Bearer test-token",
+            f"Accept: {accept}",
+            "Connection: close" if method != "GET" else "Connection: keep-alive",
+        ]
+        if body is not None:
+            headers.extend(["Content-Type: application/json", f"Content-Length: {len(raw)}"])
+        if session:
+            headers.append(f"Mcp-Session-Id: {session}")
+        if last_event_id is not None:
+            headers.append(f"Last-Event-ID: {last_event_id}")
+        writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        parsed = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                parsed[key.lower()] = value.strip()
+        status = int(head.split(b" ", 2)[1])
+        return reader, writer, status, parsed
+
+    async def initialize(self):
+        reader, writer, status, headers = await self.request(
+            "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        self.assertEqual(status, 200)
+        length = int(headers["content-length"])
+        await reader.readexactly(length)
+        writer.close()
+        await writer.wait_closed()
+        return headers["mcp-session-id"]
+
+    async def test_get_sse_replays_events_after_last_event_id(self):
+        session = await self.initialize()
+        event_id = await self.server.publish_event({
+            "jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "info", "data": "worker-ready"},
+        })
+        reader, writer, status, headers = await self.request(
+            "GET", session=session, accept="text/event-stream", last_event_id=0
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "text/event-stream")
+        frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 3)
+        self.assertIn(f"id: {event_id}".encode(), frame)
+        self.assertIn(b"event: message", frame)
+        self.assertIn(b"worker-ready", frame)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_post_can_negotiate_single_event_sse_response(self):
+        session = await self.initialize()
+        reader, writer, status, headers = await self.request(
+            "POST",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            session=session,
+            accept="text/event-stream",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "text/event-stream")
+        frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 3)
+        self.assertIn(b"event: message", frame)
+        self.assertIn(b'"id":2', frame)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_rejects_replay_outside_bounded_window(self):
+        session = await self.initialize()
+        for index in range(513):
+            await self.server.publish_event({
+                "jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"index": index},
+            })
+        reader, writer, status, _ = await self.request(
+            "GET", session=session, accept="text/event-stream", last_event_id=0
+        )
+        self.assertEqual(status, 409)
+        writer.close()
+        await writer.wait_closed()
+
+
+if __name__ == "__main__":
+    unittest.main()
