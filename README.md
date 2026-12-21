@@ -6,7 +6,7 @@ USB上のCLIエージェントを安全に起動・管理し、MCP経由で公�
 
 初期基盤を実装中です。現段階で利用できるのは、ポータブルディレクトリ初期化、設定検証、SQLite状態台帳、要求IDによる重複受付防止、イベント順序・重複排除、Guardianプロセスによる親ランタイム異常終了時の子プロセス回収、Supervisorによる子プロセス管理、単一インスタンスロック、再起動後の不確実な実行の `unknown` 化、資格情報らしいイベント値のマスキング、要求/イベントサイズ上限、バックアップです。
 
-**MCP Gateway、Claude Agent SDK Adapter、Antigravity ACP Adapter、認証Broker、Tunnelはまだ未実装です。** 仕様上の完成機能と実装済み機能を混同しないでください。
+**MCP Gateway、Claude Agent SDK Adapter、Antigravity ACP Adapter、認証Broker、Tunnelはまだ未実装です。** Capability Registryと共通Native Adapter Contractは追加済みですが、実CLI Adapterはまだ接続されていません。 仕様上の完成機能と実装済み機能を混同しないでください。
 
 ## 開発環境
 
@@ -79,7 +79,7 @@ CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで�
 
 ## 仕様
 
-- [CLI機能調査・高信頼アーキテクチャ仕様](docs/CLI_CAPABILITY_SPEC_v0.2.md)
+- [CLI機能調査・高信頼アーキテクチャ仕様](docs/CLI_CAPABILITY_SPEC_v0.2.md)\n- [Capability Registry / Native Adapter Contract](docs/ADAPTER_CONTRACT_v0.1.md)
 
 仕様ではClaude CodeのAgent SDK、Antigravity CLIのACPを第一経路とし、各CLIのHeadless経路を補完として扱います。公式プログラム連携インターフェースで利用できる機能の同等性監査を目標とします。
 
