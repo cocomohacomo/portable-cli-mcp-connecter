@@ -119,7 +119,8 @@ async def _serve(runtime: Runtime, host: str, port: int) -> None:
     gateway = MCPGatewayService(runtime.capabilities, runtime.bridge,
                                 runtime.token_broker.authorize)
     server = MCPStreamableHTTPServer(gateway, host=host, port=port,
-                                     token_validator=runtime.token_broker.authenticate)
+                                     token_validator=lambda token: runtime.token_broker.authenticate(token)
+                                     and runtime.token_broker.authorize(token, "mcp:connect"))
     try:
         await server.start()
         print(json.dumps({"state": "serving", "address": f"{host}:{port}",
