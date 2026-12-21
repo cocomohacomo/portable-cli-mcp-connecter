@@ -32,21 +32,24 @@ def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: di
     return f"mcp-{token_fingerprint}-{rpc_id}-{fingerprint}"[:200]
 
 
-def _mcp_tool_result(payload: Any, server_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+def _mcp_tool_result(
+    payload: Any, server_meta: dict[str, Any] | None = None, *, modern: bool = False
+) -> dict[str, Any]:
     if isinstance(payload, dict) and isinstance(payload.get("content"), list):
         result = dict(payload)
-        if server_meta is not None:
-            result.setdefault("_meta", server_meta)
-        return result
-    value = payload if isinstance(payload, dict) else {"value": payload}
-    state = value.get("run", {}).get("state")
-    result = {
-        "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
-        "structuredContent": value,
-        "isError": state in ("failed", "cancelled", "unknown"),
-    }
+    else:
+        value = payload if isinstance(payload, dict) else {"value": payload}
+        state = value.get("run", {}).get("state")
+        result = {
+            "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+            "isError": state in ("failed", "cancelled", "unknown"),
+        }
+        if not modern:
+            result["structuredContent"] = value
+    if modern:
+        result["resultType"] = "complete"
     if server_meta is not None:
-        result["_meta"] = server_meta
+        result.setdefault("_meta", server_meta)
     return result
 
 
@@ -352,6 +355,11 @@ class MCPStreamableHTTPServer:
             return
 
         client_capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
+        client_info = meta.get("io.modelcontextprotocol/clientInfo")
+        if not isinstance(client_info, dict):
+            await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                "error": {"code": -32602, "message": "clientInfo is required and must be an object"}})
+            return
         if not isinstance(client_capabilities, dict):
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32602, "message": "clientCapabilities is required and must be an object"}})
@@ -441,12 +449,16 @@ class MCPStreamableHTTPServer:
             return
         elif method_name == "tools/call":
             tool_name = params["name"]
-            if "__" not in tool_name:
-                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                    "error": {"code": -32602, "message": "invalid tool name"}})
-                return
-            provider, capability = tool_name.split("__", 1)
-            capability = capability.replace("__", ".")
+            if "__" in tool_name:
+                provider, capability = tool_name.split("__", 1)
+                capability = capability.replace("__", ".")
+            else:
+                provider = getattr(self.gateway, "default_provider", None)
+                if not isinstance(provider, str) or not provider:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                        "error": {"code": -32602, "message": "invalid tool name"}})
+                    return
+                capability = tool_name
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
@@ -513,7 +525,7 @@ class MCPStreamableHTTPServer:
                     try:
                         payload = await task
                         response = {"jsonrpc": "2.0", "id": rpc_id,
-                            "result": _mcp_tool_result(payload, server_meta)}
+                            "result": _mcp_tool_result(payload, server_meta, modern=True)}
                     except Exception:
                         response = {"jsonrpc": "2.0", "id": rpc_id,
                             "error": {"code": -32603, "message": "tool execution failed"}}
@@ -539,7 +551,7 @@ class MCPStreamableHTTPServer:
                     "error": {"code": -32603, "message": "tool execution failed"}},
                     {"MCP-Protocol-Version": "2026-07-28"})
                 return
-            result = _mcp_tool_result(payload, server_meta)
+            result = _mcp_tool_result(payload, server_meta, modern=True)
         else:
             await self._response(writer, 404, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32601, "message": "method not found"}})
@@ -733,8 +745,9 @@ class MCPStreamableHTTPServer:
             supported_legacy_versions = {"2025-03-26", "2025-06-18", "2025-11-25"}
             if requested_version is not None and requested_version not in supported_legacy_versions:
                 await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
-                    "error": {"code": -32001, "message": "Unsupported protocol version",
-                              "data": {"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]}}})
+                    "error": {"code": -32022, "message": "Unsupported protocol version",
+                              "data": {"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                                       "requested": requested_version}}})
                 return
             if method_name == "initialize":
                 negotiated_version = requested_version or "2025-03-26"
@@ -817,10 +830,16 @@ class MCPStreamableHTTPServer:
                 result = {"tools": self.gateway.list_tools(token)}
             elif method_name == "tools/call":
                 name = params.get("name", "")
-                if not isinstance(name, str) or "__" not in name:
+                if not isinstance(name, str) or not name:
                     raise ValueError("invalid tool name")
-                provider, capability = name.split("__", 1)
-                capability = capability.replace("__", ".")
+                if "__" in name:
+                    provider, capability = name.split("__", 1)
+                    capability = capability.replace("__", ".")
+                else:
+                    provider = getattr(self.gateway, "default_provider", None)
+                    if not isinstance(provider, str) or not provider:
+                        raise ValueError("invalid tool name")
+                    capability = name
                 meta = params.get("_meta") or {}
                 if not isinstance(meta, dict):
                     raise ValueError("tools/call _meta must be an object")

@@ -96,9 +96,10 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_2026_stateless_ping_requires_protocol_and_method_headers(self):
         body = {
-            "jsonrpc": "2.0", "id": "modern-ping", "method": "ping",
+            "jsonrpc": "2.0", "id": "modern-ping", "method": "server/discover",
             "params": {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
                 "io.modelcontextprotocol/clientCapabilities": {},
             }},
         }
@@ -120,16 +121,18 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
                 headers[key.lower()] = value.strip()
         self.assertEqual(int(head.split(b" ", 2)[1]), 200)
         response = json.loads(await reader.readexactly(int(headers["content-length"])))
-        self.assertEqual(response["result"], {})
+        self.assertEqual(response["result"]["resultType"], "complete")
+        self.assertIn("tools", response["result"]["capabilities"])
         writer.close()
         await writer.wait_closed()
 
 
     async def test_2026_body_version_without_required_header_is_header_mismatch(self):
         body = {
-            "jsonrpc": "2.0", "id": "modern-missing-header", "method": "ping",
+            "jsonrpc": "2.0", "id": "modern-missing-header", "method": "server/discover",
             "params": {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
                 "io.modelcontextprotocol/clientCapabilities": {},
             }},
         }
@@ -178,7 +181,8 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
                 "arguments": {"request_id": "modern-stream-run", "arguments": {}},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
                     "progressToken": "modern-progress",
                 },
             },
@@ -262,7 +266,8 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
                 "arguments": {"request_id": "cancel-http", "arguments": {}},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
                     "progressToken": "modern-cancel-progress",
                 },
             },
@@ -310,10 +315,11 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             port = anonymous_server.sockets[0].getsockname()[1]
             body = {
-                "jsonrpc": "2.0", "id": 21, "method": "ping",
+                "jsonrpc": "2.0", "id": 21, "method": "server/discover",
                 "params": {"_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
                 }},
             }
             raw = json.dumps(body).encode()

@@ -8,17 +8,16 @@ from portable_cli_mcp.http_transport import MCPStreamableHTTPServer
 
 
 class ConformanceGateway:
+    default_provider = "conformance"
+
     def list_tools(self, _token: str) -> list[dict[str, Any]]:
         return [{
-            "name": "conformance__echo",
+            "name": "test_simple_text",
             "description": "Echo a text value for protocol conformance tests.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "request_id": {"type": "string", "description": "Unique invocation ID"},
-                    "text": {"type": "string", "description": "Text to echo"},
-                },
-                "required": ["request_id", "text"],
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
             },
         }]
 
@@ -37,10 +36,10 @@ class ConformanceGateway:
                     "total": 1,
                 },
             })
+        raw = arguments.get("arguments", {})
         return {
-            "run": {"run_id": arguments["request_id"], "state": "succeeded"},
-            "result": {"text": arguments["text"]},
-            "duplicate": False,
+            "content": [{"type": "text", "text": raw.get("text", "hello from MCP")}],
+            "isError": False,
         }
 
     async def cancel_tool(self, _token: str, _provider: str, _capability: str, request_id: str):
