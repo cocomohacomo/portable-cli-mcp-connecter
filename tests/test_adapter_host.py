@@ -7,6 +7,7 @@ from portable_cli_mcp.adapter import (
     AdapterHost,
     AdapterRequest,
     AdapterResult,
+    AdapterUnavailable,
 )
 from portable_cli_mcp.capabilities import Capability, CapabilityStatus, CapabilityUnavailable, ProviderCapabilities
 
@@ -85,7 +86,7 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
     async def test_closed_host_rejects_new_adapter(self):
         host = AdapterHost()
         await host.close()
-        with self.assertRaises(Exception):
+        with self.assertRaises(AdapterUnavailable):
             await host.start_adapter(FakeAdapter())
 
     async def test_close_unregisters_provider(self):
