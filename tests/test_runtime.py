@@ -1,8 +1,13 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from portable_cli_mcp.runtime import Runtime
+from portable_cli_mcp.config import RuntimeConfig
+from portable_cli_mcp.worker_protocol import WorkerIdentity
+from portable_cli_mcp.adapter import AdapterHealth, AdapterResult
+from portable_cli_mcp.capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.instance_lock import InstanceAlreadyRunning
 
 
@@ -18,6 +23,57 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     await second.start()
             finally:
                 await first.stop()
+
+
+    async def test_worker_restart_budget_and_generation_pinned_reattachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Runtime(
+                Path(tmp),
+                RuntimeConfig(workers={"claude": {"options": {}}}),
+            )
+            self.assertEqual(runtime.supervisor._specs["worker-claude"].max_restarts, 3)
+
+            class FakeWorkerAdapter:
+                provider_id = "claude"
+
+                async def detect_capabilities(self):
+                    return ProviderCapabilities(
+                        "claude", "test", "test", "fake",
+                        (Capability("session.send", "Send", status=CapabilityStatus.AVAILABLE),),
+                    )
+
+                async def start(self):
+                    return None
+
+                async def invoke(self, request):
+                    return AdapterResult(request.request_id, "completed", {})
+
+                async def stream(self, request):
+                    if False:
+                        yield None
+
+                async def cancel(self, request_id):
+                    return True
+
+                async def health(self):
+                    return AdapterHealth("healthy", True)
+
+                async def close(self):
+                    return None
+
+            identity = WorkerIdentity("claude", 1234, "generation-one")
+            fake = FakeWorkerAdapter()
+            with patch("portable_cli_mcp.runtime.AdapterWorkerRPCProxy", return_value=fake) as proxy:
+                await runtime._connect_worker("claude", {
+                    "identity": identity.to_dict(), "port": 43210,
+                })
+                await runtime._connect_worker("claude", {
+                    "identity": identity.to_dict(), "port": 43210,
+                })
+                proxy.assert_called_once()
+            self.assertIn("claude", runtime._registered_workers)
+            self.assertEqual(runtime._worker_generations["claude"], identity)
+            await runtime.adapter_host.close()
 
     async def test_start_recovers_uncertain_runs_and_stop_backs_up(self):
         with tempfile.TemporaryDirectory() as tmp:
