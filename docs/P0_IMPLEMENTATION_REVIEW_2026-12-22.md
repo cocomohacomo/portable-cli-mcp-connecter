@@ -15,7 +15,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 - Verified kill-on-close Job assignment occurs before the primary thread is resumed.
 - Primary-thread enumeration requires exactly one initial thread; resume must observe suspend count 1. Unexpected states fail closed.
 - Startup failure paths terminate the suspended child and close the Job handle.
-- Added a Windows regression test for no execution before assignment and a Job-close descendant-tree test.
+- Added Windows regression tests for no execution before assignment, Job-close descendant-tree termination, and abrupt Guardian process termination while its child and grandchild are running.
 - Confirmed the optional anonymous transport mode is disabled by default and accepts unauthenticated requests only from loopback peers. Production bearer validation remains the default.
 - Host and Origin checks remain active in anonymous-loopback test mode.
 
@@ -25,7 +25,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 - Implemented server/discover, tools/list, tools/call, and subscriptions/listen for the modern profile; modern ping, initialize, GET and DELETE are not exposed.
 - Enforced required protocolVersion/clientCapabilities metadata (clientInfo remains optional), protocol-version/header agreement, method/name header agreement, JSON-RPC error mapping, weighted POST Accept negotiation, bounded Content-Length/chunked body framing, strict loopback Host/Origin validation, and request-scoped SSE.
 - Implemented Base64 sentinel decoding for Mcp-Name and schema-declared x-mcp-header / Mcp-Param-* mirroring, including nested properties, duplicate-name rejection, safe integer handling, string/boolean comparison, null/missing checks and invalid annotation filtering.
-- Modern progress and log notifications are streamed before the final tool result. The input_required result discriminator is preserved for multi-round-trip requests. Disconnect and shutdown paths cancel or terminate active work.
+- Modern progress and log notifications are streamed before the final tool result. The input_required result discriminator is preserved for multi-round-trip requests. The conformance fixture now emits three progress events for the progress scenario. Disconnect and shutdown paths cancel or terminate active work.
 - Legacy protocol version is bound to each session; legacy GET SSE replay, Last-Event-ID, DELETE and cancellation remain available. Legacy logging/setLevel is session-scoped.
 - MCP tool catalog now exposes provider-native JSON Schemas. Internal durable request_id values are derived from the bearer identity, JSON-RPC id and argument fingerprint, rather than being imposed as a user-facing MCP argument. Existing wrapped calls remain accepted for compatibility.
 - Added focused tests for discovery, version mismatch, request-scoped SSE, disconnect cancellation, subscription acknowledgement, custom parameter headers, legacy version binding and anonymous-loopback isolation.
@@ -51,7 +51,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 ## Remaining acceptance gates
 
 - The official 2026-07-28 server-stateless scenario reached 28/28 checks on an earlier reviewed head; tools/list and simple-text scenarios also passed. The progress scenario exposed a fixture that emitted only one progress event; the fixture now emits three. Final CI matrix and all targeted official MCP conformance scenarios must pass on the current PR head.
-- Windows CI must validate the descendant-tree Job Object test; direct physical Windows Guardian process-kill testing remains a separate acceptance check.
+- Windows CI must validate the suspended-start, Job Object descendant-tree and abrupt Guardian-termination fault-injection tests. User-hosted Windows hardware validation remains a separate operational check.
 - Cross-process parent-death and delayed/duplicate terminal-frame fault injection for Worker RPC remains.
 - Full MCP server capabilities outside this product's tools-only gateway (resources, prompts, sampling and elicitation) are not part of this P0 transport claim.
 - USB sudden-removal, safe-eject and filesystem/WAL tests require physical hardware.
