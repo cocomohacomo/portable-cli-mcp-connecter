@@ -53,10 +53,11 @@ async def _main() -> int:
     events: queue.Queue[str | None] = queue.Queue()
     threading.Thread(target=_read_commands, args=(events,), daemon=True).start()
     first = None
-    while first is None:
+    received = False
+    while not received:
         try:
             first = events.get_nowait()
-            break
+            received = True
         except queue.Empty:
             await asyncio.sleep(0.02)
     if first is None:
