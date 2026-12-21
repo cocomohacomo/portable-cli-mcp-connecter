@@ -237,6 +237,29 @@ class AdapterHost:
     def release_request(self, request_id: str) -> None:
         self._cancelled_requests.discard(request_id)
 
+
+    async def remove_adapter(self, provider_id: str) -> bool:
+        """Fail closed and drain one provider adapter after its worker exits."""
+        async with self._lifecycle_lock:
+            adapter = self._adapters.get(provider_id)
+            if adapter is None:
+                self.capabilities.unregister(provider_id)
+                return False
+            semaphore = self._semaphores[provider_id]
+            acquired = 0
+            try:
+                for _ in range(self._max_concurrency):
+                    await semaphore.acquire()
+                    acquired += 1
+                await adapter.close()
+            finally:
+                for _ in range(acquired):
+                    semaphore.release()
+                self._adapters.pop(provider_id, None)
+                self._semaphores.pop(provider_id, None)
+                self.capabilities.unregister(provider_id)
+            return True
+
     async def health(self) -> dict[str, AdapterHealth]:
         if self._closed:
             return {}
