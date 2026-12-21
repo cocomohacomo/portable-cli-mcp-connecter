@@ -1,5 +1,6 @@
 import asyncio
 import secrets
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -91,6 +92,31 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
                 "session_id": None, "deadline": expired, "idempotency_key": None,
                 "timeout_seconds": None,
             }})
+
+    async def test_worker_entry_parent_liveness_channel_exits_only_on_eof(self):
+        script = (
+            "import asyncio\\n"
+            "from portable_cli_mcp.worker_entry import _readline, _wait_parent_eof\\n"
+            "async def main():\\n"
+            "    await asyncio.to_thread(_readline)\\n"
+            "    await _wait_parent_eof()\\n"
+            "asyncio.run(main())\\n"
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None
+        process.stdin.write(b"startup-config\\n")
+        await process.stdin.drain()
+        await asyncio.sleep(0.05)
+        self.assertIsNone(process.returncode)
+        process.stdin.close()
+        await process.stdin.wait_closed()
+        await asyncio.wait_for(process.wait(), 3)
+        self.assertEqual(process.returncode, 0)
 
     async def test_parent_eof_shutdown_cleans_active_streams_and_adapter(self):
         self.adapter.delay = 30.0
