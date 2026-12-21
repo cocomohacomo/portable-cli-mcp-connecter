@@ -274,6 +274,7 @@ class MCPStreamableHTTPServer:
         self._active_calls: dict[tuple[str, str], dict[str, Any]] = {}
         self._modern_tasks: set[asyncio.Task] = set()
         self._subscription_tasks: set[asyncio.Task] = set()
+        self._connection_tasks: set[asyncio.Task] = set()
         self._shutdown_event = asyncio.Event()
 
     async def start(self) -> None:
@@ -328,6 +329,14 @@ class MCPStreamableHTTPServer:
         for writer in tuple(self._sse_writers):
             writer.close()
         self._sse_writers.clear()
+        current_task = asyncio.current_task()
+        connection_tasks = tuple(
+            task for task in self._connection_tasks if task is not current_task and not task.done()
+        )
+        for task in connection_tasks:
+            task.cancel()
+        if connection_tasks:
+            await asyncio.gather(*connection_tasks, return_exceptions=True)
 
     async def publish_event(self, message: dict[str, Any], *, token: str, session_id: str) -> int:
         """Publish a JSON-RPC message to one bearer identity and its replay buffer."""
@@ -866,6 +875,9 @@ class MCPStreamableHTTPServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._connection_tasks.add(current_task)
         try:
             line = await asyncio.wait_for(reader.readline(), 5)
             if not line:
@@ -1289,6 +1301,8 @@ class MCPStreamableHTTPServer:
             except (ConnectionError, OSError):
                 pass
         finally:
+            if current_task is not None:
+                self._connection_tasks.discard(current_task)
             writer.close()
             try:
                 await writer.wait_closed()
