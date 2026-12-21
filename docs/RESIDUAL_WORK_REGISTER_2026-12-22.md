@@ -20,13 +20,23 @@ provider worker is connected or production-ready.
 - Added fake-provider integration tests for invoke, stream ordering, health,
   and cancellation.
 
-The RPC service can be started around an already-constructed adapter, and the
-proxy can call it across the authenticated loopback IPC boundary. The proxy now
-pins every call to the worker generation learned at handshake, and abandoned
-streams are reclaimed after their idle lease. It is still not launched
-automatically by Guardian/Supervisor or configured by Runtime. The process
-launcher, secure secret handoff, Guardian readiness protocol, and provider
-adapter construction remain separate integration tasks.
+The RPC service is now launched through a fixed worker entrypoint under
+Guardian. Runtime accepts only the known provider IDs (`claude`, `antigravity`)
+and a bounded options object, generates an ephemeral IPC secret in memory, and
+passes startup data over the Guardian-to-worker stdin pipe. Secrets are not
+placed in argv, environment variables, or the USB config file. Guardian waits
+for the worker's bounded JSON readiness frame and reports the loopback port and
+worker identity to Supervisor. Runtime pins the proxy to that identity and
+registers it with AdapterHost. Antigravity worker permission requests share the
+durable ApprovalBroker database and remain fail-closed when no approval exists.
+
+This is process-boundary integration, not a claim of complete provider parity.
+Configured workers start live provider adapters, but all discovered capability
+entries remain UNKNOWN until operation-specific behavioral verification. Worker
+restart is intentionally disabled in this batch: after an unexpected exit the
+provider becomes unavailable rather than silently replacing the generation.
+Automatic proxy reattachment and in-flight UNKNOWN reconciliation are still
+required. Windows process-tree cleanup remains best-effort pending Job Objects.
 
 ## Residual work register
 
@@ -52,11 +62,11 @@ adapter construction remain separate integration tasks.
 
 ## Ordered implementation batches
 
-### Batch A: Worker process boundary (next)
+### Batch A: Worker process boundary (implementation integrated; validation pending)
 
-1. Define worker launch configuration and ephemeral IPC secret handoff.
-2. Start the provider worker under Guardian and verify its hello/ready handshake.
-3. Register the proxy with AdapterHost from validated Runtime configuration.
+1. [done] Define validated worker launch configuration and ephemeral IPC secret handoff over stdin.
+2. [done] Start the fixed provider worker under Guardian and verify its readiness handshake.
+3. [done] Register the generation-pinned proxy with AdapterHost from Runtime configuration.
 4. [done] Add worker-generation identity to every RPC request and response.
 5. [done] Route invoke, stream, cancel, health and close through that proxy API.
 6. [partial] Apply bounded stream leases, bounded concurrency, backpressure, and request correlation; end-to-end deadline propagation still needs launcher integration.
@@ -110,7 +120,9 @@ adapter construction remain separate integration tasks.
 
 ## Validation status
 
-Worker RPC tests now include generation mismatch and abandoned-stream cleanup
-coverage. The current branch CI must complete before this batch is marked
-validated. Do not merge this branch until all required CI jobs pass
+Worker RPC tests include generation mismatch and abandoned-stream cleanup;
+Supervisor tests cover stdin startup handoff, readiness forwarding, and clean
+shutdown. Runtime/provider live-start tests still require installed Claude SDK
+or an authenticated Antigravity CLI. Current branch CI must complete before this
+batch is marked validated. Do not merge this branch until all required CI jobs pass.
 and the remaining integration boundaries are accurately represented in docs.
