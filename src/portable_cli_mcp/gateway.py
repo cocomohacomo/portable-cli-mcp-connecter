@@ -161,25 +161,51 @@ class MCPGatewayService:
                         "event_type": event["event_type"],
                         "payload": event["payload"],
                     }
+                    for notification in (
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/message",
+                            "params": {
+                                "level": "info",
+                                "logger": "portable-cli-mcp",
+                                "data": payload,
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": progress_token,
+                                "progress": streamed,
+                                "message": event["event_type"],
+                            },
+                        },
+                    ):
+                        try:
+                            await event_publisher(notification)
+                        except Exception:
+                            # A disconnected observer must not interrupt a provider
+                            # operation whose outcome can still be recorded.
+                            continue
+            run = self.bridge.store.get_run_by_request_id(request_id)
+            if event_publisher is not None and not duplicate:
+                try:
                     await event_publisher({
                         "jsonrpc": "2.0",
                         "method": "notifications/message",
                         "params": {
-                            "level": "info",
+                            "level": "info" if run["state"] == "succeeded" else "warning",
                             "logger": "portable-cli-mcp",
-                            "data": payload,
+                            "data": {
+                                "run_id": run["run_id"],
+                                "event_type": "run.terminal",
+                                "state": run["state"],
+                                "error_code": run.get("error_code"),
+                            },
                         },
                     })
-                    await event_publisher({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": progress_token,
-                            "progress": streamed,
-                            "message": event["event_type"],
-                        },
-                    })
-            run = self.bridge.store.get_run_by_request_id(request_id)
+                except Exception:
+                    pass
             return {
                 "run": run,
                 "duplicate": duplicate,
