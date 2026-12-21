@@ -9,6 +9,9 @@ from .config import RuntimeConfig, load_config, resolve_under_root
 from .store import StateStore
 from .instance_lock import InstanceLock
 from .supervisor import ChildSpec, Supervisor
+from .capabilities import CapabilityRegistry
+from .adapter import AdapterHost
+from .bridge import SessionEventBridge
 
 
 class Runtime:
@@ -22,6 +25,10 @@ class Runtime:
             self.data_dir / "runtime.sqlite3",
             busy_timeout_ms=self.config.store_busy_timeout_ms,
         )
+        self.capabilities = CapabilityRegistry()
+        self.capabilities.restore_from_store(self.store, stale=True)
+        self.adapter_host = AdapterHost(store=self.store, capabilities=self.capabilities)
+        self.bridge = SessionEventBridge(self.store, self.adapter_host)
         specs = [
             ChildSpec(name=name, argv=tuple(argv), cwd=self.root)
             for name, argv in self.config.adapters.items()
@@ -81,10 +88,19 @@ class Runtime:
         # Configured adapters are ready only while their supervised processes are alive.
         adapters_ready = all(item["state"] == "running" for item in children)
         ready = integrity == ["ok"] and adapters_ready
+        capability_summary = {
+            "providers": len(self.capabilities.list_providers()),
+            "stale_or_unverified": sum(
+                1 for provider in self.capabilities.list_providers()
+                for capability in provider.capabilities
+                if not capability.executable
+            ),
+        }
         return {
             "state": "healthy" if ready else "degraded",
             "ready": ready,
             "database_integrity": integrity,
             "recovered_runs": self.recovered_runs,
             "adapters": children,
+            "capabilities": capability_summary,
         }
