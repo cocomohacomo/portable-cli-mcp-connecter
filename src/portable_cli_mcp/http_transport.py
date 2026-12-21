@@ -405,12 +405,6 @@ class MCPStreamableHTTPServer:
                     {"WWW-Authenticate": "Bearer"},
                 )
                 return
-            if headers.get("mcp-protocol-version") == "2026-07-28" and method != "POST":
-                await self._response(writer, 405,
-                    {"error": "2026-07-28 Streamable HTTP requires POST"},
-                    {"Allow": "POST"})
-                return
-
             host_header = headers.get("host", "").lower()
             allowed_hosts = {"localhost", "127.0.0.1", "[::1]"}
             if host_header and not any(
@@ -427,6 +421,12 @@ class MCPStreamableHTTPServer:
                 ):
                     await self._response(writer, 403, {"error": "Origin not allowed"})
                     return
+
+            if headers.get("mcp-protocol-version") == "2026-07-28" and method != "POST":
+                await self._response(writer, 405,
+                    {"error": "2026-07-28 Streamable HTTP requires POST"},
+                    {"Allow": "POST"})
+                return
 
             token_digest = hashlib.sha256(token.encode()).hexdigest()
             if method == "GET":
