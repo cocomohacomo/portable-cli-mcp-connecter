@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import hashlib
+from urllib.parse import urlsplit
 from typing import Any, Callable
 
 from .gateway import MCPGatewayService, GatewayAuthorizationError
@@ -32,7 +34,7 @@ class MCPStreamableHTTPServer:
         self.max_body_bytes = max_body_bytes
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
-        self._sessions: set[str] = set()
+        self._sessions: dict[str, str] = {}
 
     async def start(self) -> None:
         if self._server is not None:
@@ -81,15 +83,6 @@ class MCPStreamableHTTPServer:
                     headers[key.strip().lower()] = value.strip()
             if path != "/mcp":
                 await self._response(writer, 404, {"error": "not found"}); return
-            if method == "DELETE":
-                session = headers.get("mcp-session-id", "")
-                if session not in self._sessions:
-                    await self._response(writer, 404); return
-                self._sessions.discard(session)
-                await self._response(writer, 200); return
-            if method != "POST":
-                await self._response(writer, 405, {"error": "POST or DELETE required"},
-                                     {"Allow": "POST, DELETE"}); return
             auth = headers.get("authorization", "")
             if not auth.startswith("Bearer "):
                 await self._response(writer, 401, {"error": "bearer token required"},
@@ -99,6 +92,27 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 401, {"error": "invalid or expired bearer token"},
                                      {"WWW-Authenticate": "Bearer"})
                 return
+            host_header = headers.get("host", "").lower()
+            allowed_hosts = {"localhost", "127.0.0.1", "[::1]"}
+            if host_header and not any(host_header == item or host_header.startswith(item + ":")
+                                       for item in allowed_hosts):
+                await self._response(writer, 400, {"error": "invalid Host header"}); return
+            origin = headers.get("origin")
+            if origin:
+                parsed_origin = urlsplit(origin)
+                if parsed_origin.scheme not in ("http", "https") or parsed_origin.hostname not in (
+                    "localhost", "127.0.0.1", "::1"
+                ):
+                    await self._response(writer, 403, {"error": "Origin not allowed"}); return
+            if method == "DELETE":
+                session = headers.get("mcp-session-id", "")
+                if self._sessions.get(session) != hashlib.sha256(token.encode()).hexdigest():
+                    await self._response(writer, 404); return
+                self._sessions.pop(session, None)
+                await self._response(writer, 200); return
+            if method != "POST":
+                await self._response(writer, 405, {"error": "POST or DELETE required"},
+                                     {"Allow": "POST, DELETE"}); return
             try:
                 length = int(headers.get("content-length", "-1"))
             except ValueError:
@@ -118,14 +132,14 @@ class MCPStreamableHTTPServer:
             response_headers = {"MCP-Protocol-Version": headers.get("mcp-protocol-version", "2025-03-26")}
             if method_name == "initialize":
                 new_session = secrets.token_urlsafe(24)
-                self._sessions.add(new_session)
+                self._sessions[new_session] = hashlib.sha256(token.encode()).hexdigest()
                 result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {"listChanged": False}},
                           "serverInfo": {"name": "portable-cli-mcp-connecter", "version": "0.1.0"}}
                 response_headers["Mcp-Session-Id"] = new_session
+            elif self._sessions.get(session) != hashlib.sha256(token.encode()).hexdigest():
+                await self._response(writer, 404, {"error": "valid MCP session required"}); return
             elif method_name == "notifications/initialized":
                 await self._response(writer, 202, None); return
-            elif session not in self._sessions:
-                await self._response(writer, 404, {"error": "valid MCP session required"}); return
             elif method_name == "ping":
                 result = {}
             elif method_name == "tools/list":
