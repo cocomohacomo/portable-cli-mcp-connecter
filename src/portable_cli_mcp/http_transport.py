@@ -454,6 +454,16 @@ class MCPStreamableHTTPServer:
                 self._active_calls[active_key] = active_call
                 try:
                     payload = await task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+                    run = self.gateway.bridge.store.get_run_by_request_id(internal_request_id)
+                    payload = {
+                        "run": run,
+                        "duplicate": False,
+                        "result": {"cancelled": run["state"] == "cancelled"},
+                    }
                 finally:
                     if self._active_calls.get(active_key) is active_call:
                         self._active_calls.pop(active_key, None)
