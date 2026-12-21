@@ -5,7 +5,7 @@ import asyncio
 from typing import Any, AsyncIterator
 
 from .adapter import AdapterEvent, AdapterHost, AdapterRequest, AdapterResult
-from .store import StateStore
+from .store import StateStore, StoreError
 
 
 class BridgeError(RuntimeError):
@@ -164,11 +164,10 @@ class SessionEventBridge:
             raise
 
     def _find_run(self, request_id: str) -> dict[str, Any]:
-        with self.store._connection() as db:
-            row = db.execute("SELECT * FROM runs WHERE request_id=?", (request_id,)).fetchone()
-        if row is None:
-            raise BridgeError(f"request not found: {request_id}")
-        return dict(row)
+        try:
+            return self.store.get_run_by_request_id(request_id)
+        except StoreError as exc:
+            raise BridgeError(f"request not found: {request_id}") from exc
 
     def _mark_unknown(self, run_id: str, code: str) -> None:
         try:
