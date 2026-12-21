@@ -173,6 +173,55 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+
+    async def test_legacy_protocol_version_is_bound_to_session(self):
+        init_body = {"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {}}
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        raw = json.dumps(init_body).encode()
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2025-11-25\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        headers = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.lower()] = value.strip()
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertEqual(response["result"]["protocolVersion"], "2025-11-25")
+        session = headers["mcp-session-id"]
+        writer.close()
+        await writer.wait_closed()
+
+        body = {"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": {}}
+        raw = json.dumps(body).encode()
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2025-11-25\r\n"
+            f"Mcp-Session-Id: {session}\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+        ).encode() + raw)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        headers = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.lower()] = value.strip()
+        self.assertEqual(int(head.split(b" ", 2)[1]), 200)
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertEqual(response["id"], 12)
+        writer.close()
+        await writer.wait_closed()
+
     async def test_get_sse_replays_events_after_last_event_id(self):
         session = await self.initialize()
         event_id = await self.server.publish_event({
