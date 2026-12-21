@@ -51,7 +51,7 @@ class Runtime:
                 name=name,
                 argv=(sys.executable, "-m", "portable_cli_mcp.worker_entry"),
                 cwd=self.root,
-                max_restarts=0,
+                max_restarts=3,
                 startup_timeout_seconds=45.0,
                 startup_payload={
                     "provider_id": provider_id,
@@ -68,6 +68,8 @@ class Runtime:
         self._started = False
         self._worker_monitor_task = None
         self._registered_workers: set[str] = set()
+        self._worker_generations: dict[str, WorkerIdentity] = {}
+        self._worker_generation_attempted: dict[str, WorkerIdentity] = {}
 
     async def start(self) -> None:
         self.instance_lock.acquire()
@@ -80,18 +82,10 @@ class Runtime:
             statuses = {item.name: item for item in self.supervisor.statuses}
             for provider_id, name in self._worker_names.items():
                 status = statuses.get(name)
-                worker = status.worker if status is not None and status.state == "running" else None
-                if not isinstance(worker, dict):
-                    continue
-                identity = WorkerIdentity.from_dict(worker["identity"])
-                proxy = AdapterWorkerRPCProxy(
-                    provider_id, "127.0.0.1", int(worker["port"]),
-                    self._worker_secrets[provider_id], expected_identity=identity,
-                )
-                await self.adapter_host.start_adapter(proxy)
-                self._registered_workers.add(provider_id)
+                if status is not None and status.state == "running" and isinstance(status.worker, dict):
+                    await self._connect_worker(provider_id, status.worker)
             self._started = True
-            if self._registered_workers:
+            if self._worker_names:
                 import asyncio
                 self._worker_monitor_task = asyncio.create_task(self._monitor_workers())
         except BaseException:
@@ -104,25 +98,59 @@ class Runtime:
                     self.instance_lock.release()
             raise
 
+    async def _connect_worker(self, provider_id: str, worker: dict[str, object]) -> None:
+        identity = WorkerIdentity.from_dict(worker["identity"])
+        if self._worker_generation_attempted.get(provider_id) == identity:
+            return
+        self._worker_generation_attempted[provider_id] = identity
+        proxy = AdapterWorkerRPCProxy(
+            provider_id,
+            "127.0.0.1",
+            int(worker["port"]),
+            self._worker_secrets[provider_id],
+            expected_identity=identity,
+        )
+        await self.adapter_host.start_adapter(proxy)
+        self._registered_workers.add(provider_id)
+        self._worker_generations[provider_id] = identity
+
     async def _monitor_workers(self) -> None:
         import asyncio
         try:
-            while self._registered_workers:
+            while self._started:
                 await asyncio.sleep(0.2)
                 statuses = {item.name: item for item in self.supervisor.statuses}
-                for provider_id in tuple(self._registered_workers):
-                    name = self._worker_names[provider_id]
+                for provider_id, name in self._worker_names.items():
                     status = statuses.get(name)
-                    if status is not None and status.state == "running":
+                    worker = status.worker if status is not None and status.state == "running" else None
+                    if isinstance(worker, dict):
+                        identity = WorkerIdentity.from_dict(worker["identity"])
+                        if self._worker_generations.get(provider_id) == identity:
+                            continue
+                        if provider_id in self._registered_workers:
+                            self._registered_workers.discard(provider_id)
+                            try:
+                                await self.adapter_host.remove_adapter(provider_id)
+                            except Exception:
+                                pass
+                            self.store.mark_provider_interrupted_unknown(provider_id)
+                            self._worker_generations.pop(provider_id, None)
+                        try:
+                            await self._connect_worker(provider_id, worker)
+                        except Exception:
+                            # Do not replay any uncertain request. Retry only after a
+                            # new worker generation is observed.
+                            continue
                         continue
-                    self._registered_workers.discard(provider_id)
-                    try:
-                        await self.adapter_host.remove_adapter(provider_id)
-                    except Exception:
-                        # The worker is already gone; capability admission is removed
-                        # in remove_adapter.finally even if remote close cannot complete.
-                        pass
-                    self.store.mark_provider_interrupted_unknown(provider_id)
+
+                    if provider_id in self._registered_workers:
+                        self._registered_workers.discard(provider_id)
+                        self._worker_generations.pop(provider_id, None)
+                        try:
+                            await self.adapter_host.remove_adapter(provider_id)
+                        except Exception:
+                            pass
+                        self.store.mark_provider_interrupted_unknown(provider_id)
         except asyncio.CancelledError:
             raise
 
@@ -155,6 +183,8 @@ class Runtime:
         finally:
             self._started = False
             self._registered_workers.clear()
+            self._worker_generations.clear()
+            self._worker_generation_attempted.clear()
             self.instance_lock.release()
 
     def health(self) -> dict[str, object]:
