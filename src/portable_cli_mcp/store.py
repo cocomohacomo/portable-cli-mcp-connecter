@@ -315,7 +315,9 @@ class StateStore:
         serialized = self._json(safe)
         if len(serialized.encode("utf-8")) > MAX_EVENT_BYTES:
             raise ValueError("capability manifest exceeds the configured safety limit")
-        fingerprint = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        fingerprint_payload = dict(safe)
+        fingerprint_payload.pop("detected_at", None)
+        fingerprint = hashlib.sha256(self._json(fingerprint_payload).encode("utf-8")).hexdigest()
         provider_id = str(safe["provider_id"])
         now = utc_now()
         with self._lock, self._connection() as db:
@@ -386,6 +388,16 @@ class StateStore:
             result["snapshot"] = json.loads(result.pop("snapshot_json"))
             result["changes"] = json.loads(result.pop("change_json"))
             return result
+
+    def list_latest_capability_snapshots(self) -> list[dict[str, Any]]:
+        """Return one latest manifest snapshot per provider, for read-only restoration."""
+        with self._lock, self._connection() as db:
+            rows = db.execute(
+                """SELECT snapshot_json FROM capability_manifests AS current
+                   WHERE created_at=(SELECT MAX(created_at) FROM capability_manifests
+                                     WHERE provider_id=current.provider_id)"""
+            ).fetchall()
+            return [json.loads(row["snapshot_json"]) for row in rows]
 
     def list_capability_history(self, provider_id: str, limit: int = 50) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
