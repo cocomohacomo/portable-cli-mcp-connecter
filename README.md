@@ -6,7 +6,7 @@ USB上のCLIエージェントを安全に起動・管理し、MCP経由で公�
 
 ポータブルランタイム、SQLite状態台帳、認証付きIPC、Worker RPC、Guardian/Supervisor管理下の固定Worker起動、RuntimeからのClaude/Antigravity Worker登録、MCP GatewayのStreamable HTTP JSON/SSE経路を実装中です。WorkerのIPC秘密情報はRuntimeが起動時に生成し、GuardianからWorkerへstdinパイプで渡します。設定ファイル、argv、環境変数には保存しません。
 
-Claude Agent SDKとAntigravity ACPのアダプターはWorker内で起動できます。検出された機能は、個別の動作検証が終わるまでUNKNOWNのままです。Worker異常終了時の自動再接続、実行中要求のUNKNOWN照合、WorkerイベントとSSE配信の自動接続、Windows Job Objects、完全な機能同等性監査は未完了です。SSEはBearer単位のイベント分離と最大512件のLast-Event-ID再開バッファを持ちますが、現時点ではpublish_event APIからの明示的な発行が必要です。CI成功と実CLI実機検証を区別し、未検証機能を利用可能と表示しません。
+Claude Agent SDKとAntigravity ACPのアダプターはWorker内で起動できます。検出された機能は、個別の動作検証が終わるまでUNKNOWNのままです。Workerは最大3回の再起動を行い、新しい世代のidentityを確認してからProxyを再接続します。中断した要求はUNKNOWNにし、自動再実行しません。MCP tools/callにprogressTokenが指定された場合、SessionEventBridge経由のProviderイベントと進捗通知を、そのMCPセッション専用SSEへ配信します。各セッションは独立した512件の再開バッファを持ちます。HTTP切断からProviderキャンセルへの伝播、Windows Job Objects、完全な機能同等性監査、公式MCP conformance試験は継続課題です。CI成功と実CLI実機検証を区別し、未検証機能を利用可能と表示しません。
 
 ## 開発環境
 
@@ -100,4 +100,4 @@ CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで�
 
 ## Security and local MCP endpoint
 
-The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. POST supports negotiated JSON or one-message SSE responses; GET supports authenticated SSE notifications with bearer-scoped replay and `Last-Event-ID` recovery (512-event bounded window). Provider/worker events are not yet automatically forwarded into this SSE publisher. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only; tunnel lifecycle and remote exposure remain disabled.
+The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` activates the provider adapter stream and forwards persisted provider events and MCP progress notifications to that session's GET stream. Token revocation and session deletion terminate open SSE streams. HTTP observer disconnect does not yet cancel an active provider operation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only; tunnel lifecycle and remote exposure remain disabled.
