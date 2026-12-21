@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from portable_cli_mcp.supervisor import ChildSpec, Supervisor
-from portable_cli_mcp.guardian import _create_windows_kill_job, _close_windows_job
+from portable_cli_mcp.guardian import (\n    _create_windows_kill_job, _close_windows_job, _resume_windows_primary_thread,\n)
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
