@@ -199,6 +199,7 @@ class MCPStreamableHTTPServer:
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
         self._session_protocol_versions: dict[str, str] = {}
+        self._session_log_levels: dict[str, str] = {}
         self._events: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
         self._session_event_ids: dict[str, int] = {}
         self._event_condition = asyncio.Condition()
@@ -254,6 +255,7 @@ class MCPStreamableHTTPServer:
             await asyncio.gather(*modern_tasks, return_exceptions=True)
         self._sessions.clear()
         self._session_protocol_versions.clear()
+        self._session_log_levels.clear()
         self._events.clear()
         self._session_event_ids.clear()
         for writer in tuple(self._sse_writers):
@@ -880,6 +882,7 @@ class MCPStreamableHTTPServer:
                     return
                 self._sessions.pop(session, None)
                 self._session_protocol_versions.pop(session, None)
+                self._session_log_levels.pop(session, None)
                 self._events.pop(session, None)
                 self._session_event_ids.pop(session, None)
                 async with self._event_condition:
@@ -985,9 +988,10 @@ class MCPStreamableHTTPServer:
                 new_session = secrets.token_urlsafe(24)
                 self._sessions[new_session] = token_digest
                 self._session_protocol_versions[new_session] = negotiated_version
+                self._session_log_levels[new_session] = ""
                 result = {
                     "protocolVersion": negotiated_version,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {"tools": {"listChanged": False}, "logging": {}},
                     "serverInfo": {"name": "portable-cli-mcp-connecter", "version": "0.1.0"},
                 }
                 response_headers["Mcp-Session-Id"] = new_session
@@ -997,6 +1001,15 @@ class MCPStreamableHTTPServer:
             elif method_name == "notifications/initialized":
                 await self._response(writer, 202)
                 return
+            elif method_name == "logging/setLevel":
+                level = params.get("level")
+                valid_levels = {"debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"}
+                if not isinstance(level, str) or level not in valid_levels:
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                        "error": {"code": -32602, "message": "invalid logging level"}})
+                    return
+                self._session_log_levels[session or ""] = level
+                result = {}
             elif method_name == "notifications/cancelled":
                 target_id = params.get("requestId")
                 if isinstance(target_id, bool) or not isinstance(target_id, (str, int)):
@@ -1066,6 +1079,7 @@ class MCPStreamableHTTPServer:
                 if not isinstance(extension, dict):
                     raise ValueError("_meta.portable-cli-mcp must be an object")
                 stream_requested = extension.get("stream", False)
+                legacy_log_level = self._session_log_levels.get(session or "", "")
                 if not isinstance(stream_requested, bool):
                     raise ValueError("_meta.portable-cli-mcp.stream must be a boolean")
                 async def publish_to_session(notification: dict[str, Any]) -> None:
@@ -1092,7 +1106,7 @@ class MCPStreamableHTTPServer:
                     token, provider, capability, gateway_arguments,
                     progress_token=progress_token,
                     stream=stream_requested,
-                    event_publisher=publish_to_session if progress_token is not None else None,
+                    event_publisher=publish_to_session if (progress_token is not None or stream_requested or legacy_log_level) else None,
                 ))
                 active_call = {
                     "task": task,
