@@ -4,7 +4,7 @@
 
 - TokenBroker issues high-entropy bearer tokens, stores only SHA-256 digests, applies exact or provider-wildcard scopes, supports expiry and revocation, and exposes a one-time token display workflow.
 - ApprovalBroker persists pending human decisions. ACP agent-originated permission requests are routed to it when supplied to the Antigravity adapter. Missing/expired decisions are denied/cancelled; no implicit approval.
-- MCP HTTP JSON request/response endpoint supports initialize, tools/list, tools/call, ping and session deletion. Every request requires a valid bearer token; tool listing/invocation additionally checks capability scopes. Server binds only to loopback.
+- MCP HTTP JSON request/response endpoint supports initialize, tools/list, tools/call, ping and session deletion. Every request requires a valid bearer token with the `mcp:connect` scope; tool listing/invocation additionally checks capability scopes. Server binds only to loopback.
 - Authenticated loopback JSON-RPC IPC provides request/response correlation and shared-secret verification for worker-process integration.
 - CLI commands: `token-issue`, `token-revoke`, `approval-list`, `approval-decide`, and `serve`.
 
