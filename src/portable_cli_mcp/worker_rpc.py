@@ -185,6 +185,20 @@ class AdapterWorkerRPCServer:
             raise
         return {"stream_id": stream_id}
 
+    async def _release_stream(
+        self, stream_id: str, stream: _WorkerStream, *, cancel: bool
+    ) -> bool:
+        # Pop before awaiting so terminal delivery, explicit close, and lease
+        # expiry cannot release the same semaphore slot more than once.
+        if self._streams.get(stream_id) is not stream:
+            return False
+        self._streams.pop(stream_id, None)
+        if cancel and not stream.task.done():
+            stream.task.cancel()
+        await asyncio.gather(stream.task, return_exceptions=True)
+        self._stream_slots.release()
+        return True
+
     async def _stream_next(self, params: dict[str, Any]) -> dict[str, Any]:
         stream_id = params["stream_id"]
         stream = self._streams.get(stream_id)
@@ -194,22 +208,22 @@ class AdapterWorkerRPCServer:
         try:
             value = await asyncio.wait_for(stream.queue.get(), timeout=15.0)
         except TimeoutError:
+            if self._streams.get(stream_id) is not stream:
+                raise IPCError("stream expired or closed")
             return {"pending": True}
+        if self._streams.get(stream_id) is not stream:
+            raise IPCError("stream expired or closed")
         stream.touched_at = time.monotonic()
         if value.get("done") or value.get("error"):
-            self._streams.pop(stream_id, None)
-            self._stream_slots.release()
-            await asyncio.gather(stream.task, return_exceptions=True)
+            await self._release_stream(stream_id, stream, cancel=False)
         return value
 
     async def _stream_close(self, params: dict[str, Any]) -> bool:
-        stream = self._streams.pop(params["stream_id"], None)
+        stream_id = params["stream_id"]
+        stream = self._streams.get(stream_id)
         if stream is None:
             return False
-        stream.task.cancel()
-        await asyncio.gather(stream.task, return_exceptions=True)
-        self._stream_slots.release()
-        return True
+        return await self._release_stream(stream_id, stream, cancel=True)
 
     async def _close_adapter(self, _params: dict[str, Any]) -> bool:
         if self._adapter_closed:
