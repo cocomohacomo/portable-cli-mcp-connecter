@@ -54,10 +54,13 @@ class Runtime:
     async def stop(self) -> Path:
         try:
             await self.supervisor.stop()
-            self.store.checkpoint()
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             backup = self.backup_dir / f"runtime-{stamp}.sqlite3"
-            return self.store.backup(backup)
+            backup = self.store.backup(backup)
+            busy, _, _ = self.store.checkpoint()
+            if busy:
+                raise RuntimeError("SQLite WAL checkpoint is busy; keep the USB connected and retry shutdown")
+            return backup
         finally:
             self._started = False
             self.instance_lock.release()
