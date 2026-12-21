@@ -15,7 +15,8 @@ class SecurityBrokerTests(unittest.IsolatedAsyncioTestCase):
     async def test_token_hash_scopes_expiry_and_revocation(self):
         with tempfile.TemporaryDirectory() as tmp:
             broker = TokenBroker(Path(tmp) / "tokens.sqlite3")
-            token, token_id = broker.issue(["claude:session.*", "mcp:connect"])
+            token, token_id = broker.issue(["claude:*", "mcp:connect"])
+            self.assertTrue(broker.authenticate(token))
             self.assertTrue(broker.authorize(token, "claude:session.send"))
             self.assertFalse(broker.authorize(token, "agy:session.new"))
             self.assertFalse(broker.authorize("wrong", "mcp:connect"))
@@ -32,9 +33,19 @@ class SecurityBrokerTests(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.01)
             self.assertEqual(pending[0]["details"]["tool"], "shell")
+            secret_task = asyncio.create_task(broker.request("agy", "r2",
+                {"authorization": "Bearer abc.def.ghi", "tool": "shell"}, timeout=2))
+            for _ in range(100):
+                pending = broker.pending()
+                if len(pending) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(pending[1]["details"]["authorization"], "[REDACTED]")
             self.assertTrue(broker.decide(pending[0]["approval_id"], allow=False))
             result = await task
             self.assertFalse(result["allow"])
+            self.assertTrue(broker.decide(pending[1]["approval_id"], allow=False))
+            await secret_task
 
 
 class IPCServerTests(unittest.IsolatedAsyncioTestCase):
@@ -102,6 +113,14 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
             {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
         self.assertEqual(status, 200)
         self.assertEqual(tools["result"]["tools"][0]["name"], "demo__session__send")
+        status, _, _ = await self.request("POST", "/mcp",
+            {"Authorization":"Bearer secret","Mcp-Session-Id":session},
+            {"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}})
+        self.assertEqual(status, 200)
+        status, _, _ = await self.request("POST", "/mcp",
+            {"Authorization":"Bearer another-token","Mcp-Session-Id":session},
+            {"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}})
+        self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":
