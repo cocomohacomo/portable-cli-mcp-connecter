@@ -1,11 +1,13 @@
-"""Async subprocess supervisor with bounded restart and graceful shutdown."""
+"""Async subprocess supervisor with bounded restart and guardian-backed shutdown."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import signal
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -43,7 +45,11 @@ class ChildStatus:
 
 
 class Supervisor:
-    """Supervise configured local processes; never invoke a shell."""
+    """Supervise configured local processes; never invoke a shell.
+
+    Each adapter is owned by a guardian process. If this supervisor crashes,
+    the guardian observes stdin EOF and terminates the adapter process group.
+    """
 
     def __init__(self, specs: list[ChildSpec], shutdown_grace_seconds: float = 8.0) -> None:
         names = [spec.name for spec in specs]
@@ -54,6 +60,7 @@ class Supervisor:
         self._specs = {spec.name: spec for spec in specs}
         self._grace = shutdown_grace_seconds
         self._processes: dict[str, asyncio.subprocess.Process] = {}
+        self._child_pids: dict[str, int] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping = asyncio.Event()
         self._statuses = {name: ChildStatus(name=name) for name in names}
@@ -69,43 +76,64 @@ class Supervisor:
         for name, spec in self._specs.items():
             self._statuses[name].state = "starting"
             self._tasks[name] = asyncio.create_task(self._watch(spec), name=f"supervisor:{name}")
-        # Wait until each process has either started or failed its first spawn.
         while any(s.state == "starting" for s in self._statuses.values()):
             await asyncio.sleep(0.01)
 
     async def _watch(self, spec: ChildSpec) -> None:
         status = self._statuses[spec.name]
         while not self._stopping.is_set():
+            guardian: asyncio.subprocess.Process | None = None
             try:
                 kwargs = {}
                 if os.name == "nt":
                     kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
                 else:
                     kwargs["start_new_session"] = True
-                env = os.environ.copy()
-                env.update(spec.env)
-                process = await asyncio.create_subprocess_exec(
-                    *spec.argv, cwd=str(spec.cwd) if spec.cwd else None, env=env,
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL, **kwargs
+                guardian = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "portable_cli_mcp.guardian",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, cwd=str(spec.cwd) if spec.cwd else None,
+                    env=os.environ.copy(), **kwargs
                 )
-                self._processes[spec.name] = process
-                status.pid = process.pid
+                self._processes[spec.name] = guardian
+                assert guardian.stdin is not None and guardian.stdout is not None
+                request = {
+                    "argv": list(spec.argv),
+                    "cwd": str(spec.cwd) if spec.cwd else None,
+                    "env": dict(spec.env),
+                    "shutdown_grace_seconds": self._grace,
+                }
+                guardian.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+                await guardian.stdin.drain()
+                line = await asyncio.wait_for(guardian.stdout.readline(), timeout=10.0)
+                if not line:
+                    raise RuntimeError("guardian exited before adapter became ready")
+                handshake = json.loads(line.decode("utf-8"))
+                if handshake.get("ready") is not True or not isinstance(handshake.get("pid"), int):
+                    raise RuntimeError(f"guardian startup failed: {handshake.get('error', 'invalid handshake')}")
+                self._child_pids[spec.name] = handshake["pid"]
+                status.pid = handshake["pid"]
                 status.state = "running"
-                exit_code = await process.wait()
+                exit_code = await guardian.wait()
                 status.last_exit_code = exit_code
                 status.pid = None
+                self._child_pids.pop(spec.name, None)
                 self._processes.pop(spec.name, None)
                 if self._stopping.is_set():
                     status.state = "stopped"
                     return
-                status.last_error = f"child exited with code {exit_code}"
+                status.last_error = f"adapter guardian exited with code {exit_code}"
             except asyncio.CancelledError:
                 status.state = "stopped"
                 raise
-            except Exception as exc:  # surfaced as health state, never logged with argv
+            except Exception as exc:
                 status.last_error = type(exc).__name__
                 status.pid = None
+                self._child_pids.pop(spec.name, None)
+                if guardian is not None and guardian.returncode is None:
+                    guardian.kill()
+                    await guardian.wait()
+                self._processes.pop(spec.name, None)
                 if self._stopping.is_set():
                     status.state = "stopped"
                     return
@@ -125,41 +153,40 @@ class Supervisor:
 
     async def stop(self) -> None:
         self._stopping.set()
-        for name, process in list(self._processes.items()):
-            if process.returncode is None:
+        for name, guardian in list(self._processes.items()):
+            if guardian.returncode is None and guardian.stdin is not None:
                 try:
-                    if os.name == "nt":
-                        process.send_signal(signal.CTRL_BREAK_EVENT)
-                    else:
-                        os.killpg(process.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        process.terminate()
-                    except ProcessLookupError:
-                        pass
+                    guardian.stdin.write(b"STOP\n")
+                    await guardian.stdin.drain()
+                    guardian.stdin.close()
+                except (BrokenPipeError, ConnectionError):
+                    pass
         if self._processes:
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*(p.wait() for p in list(self._processes.values()))),
-                    timeout=self._grace,
+                    timeout=self._grace + 2.0,
                 )
             except TimeoutError:
-                for process in list(self._processes.values()):
-                    if process.returncode is None:
-                        try:
-                            if os.name != "nt":
-                                os.killpg(process.pid, signal.SIGKILL)
-                            else:
-                                process.kill()
-                        except (ProcessLookupError, PermissionError, OSError):
-                            try:
-                                process.kill()
-                            except ProcessLookupError:
-                                pass
+                # Kill adapter process groups first, then guardian processes.
+                for name, pid in list(self._child_pids.items()):
+                    try:
+                        if os.name != "nt":
+                            os.killpg(pid, signal.SIGKILL)
+                        else:
+                            os.kill(pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                for guardian in list(self._processes.values()):
+                    if guardian.returncode is None:
+                        guardian.kill()
+                await asyncio.gather(*(p.wait() for p in list(self._processes.values())),
+                                     return_exceptions=True)
         if self._tasks:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._tasks.clear()
         self._processes.clear()
+        self._child_pids.clear()
         for status in self._statuses.values():
             status.pid = None
             status.state = "stopped"
