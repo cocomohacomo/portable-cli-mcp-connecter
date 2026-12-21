@@ -67,6 +67,29 @@ class RuntimeConfig:
             options = spec.get("options", {})
             if not isinstance(options, dict):
                 raise ConfigError(f"worker {provider!r} options must be an object")
+            allowed_options = {
+                "claude": {"cwd", "permission_mode", "model", "max_turns", "hooks"},
+                "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
+            }[provider]
+            unknown_options = set(options) - allowed_options
+            if unknown_options:
+                raise ConfigError(
+                    f"unsupported {provider} worker options: {', '.join(sorted(unknown_options))}"
+                )
+            def reject_secret_fields(value: Any) -> None:
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        normalized = str(key).lower().replace("-", "_")
+                        if any(part in normalized for part in (
+                            "token", "secret", "password", "api_key", "apikey",
+                            "authorization", "credential", "private_key",
+                        )):
+                            raise ConfigError("worker options must not contain credential fields")
+                        reject_secret_fields(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        reject_secret_fields(item)
+            reject_secret_fields(options)
         for name, argv in self.adapters.items():
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("adapter names must be non-empty strings")
