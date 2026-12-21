@@ -473,7 +473,7 @@ class MCPStreamableHTTPServer:
                 result = {
                     "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                     "structuredContent": payload,
-                    "isError": False,
+                    "isError": payload.get("run", {}).get("state") in ("failed", "cancelled", "unknown"),
                 }
             else:
                 await self._response(
