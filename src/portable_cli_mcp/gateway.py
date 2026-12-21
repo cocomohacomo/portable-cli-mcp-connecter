@@ -260,6 +260,26 @@ class MCPGatewayService:
             },
         }
 
+    async def cancel_tool(
+        self,
+        access_token: str,
+        provider_id: str,
+        capability_id: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        if not access_token:
+            raise GatewayAuthorizationError("missing access token")
+        scope = f"{provider_id}:{capability_id}"
+        if not self.authorizer(access_token, scope):
+            raise GatewayAuthorizationError("token lacks required capability scope")
+        run = self.bridge.store.get_run_by_request_id(request_id)
+        if run["provider"] != provider_id:
+            raise ValueError("request provider does not match persisted run")
+        operation = (run.get("request") or {}).get("operation")
+        if operation != capability_id:
+            raise ValueError("request capability does not match persisted run")
+        return await self.bridge.cancel(provider_id, request_id)
+
     def read_capabilities(self, access_token: str) -> dict[str, Any]:
         if not access_token:
             raise GatewayAuthorizationError("missing access token")
