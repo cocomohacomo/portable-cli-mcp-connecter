@@ -58,7 +58,7 @@ class ACPStdioClient:
     async def _write(self, message: Mapping[str, Any]) -> None:
         if self.process is None or self.process.stdin is None or self.process.returncode is not None:
             raise ACPProtocolError("ACP process is not running")
-        raw = (json.dumps(dict(message), ensure_ascii=False, separators=(",", ":")) + "\\n").encode()
+        raw = (json.dumps(dict(message), ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         async with self._write_lock:
             self.process.stdin.write(raw)
             await self.process.stdin.drain()
