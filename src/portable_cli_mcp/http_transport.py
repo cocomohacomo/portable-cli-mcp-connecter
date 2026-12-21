@@ -56,6 +56,7 @@ class MCPStreamableHTTPServer:
         self._event_condition = asyncio.Condition()
         self._sse_writers: set[asyncio.StreamWriter] = set()
         self._active_calls: dict[tuple[str, str], dict[str, Any]] = {}
+        self._modern_tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if self._server is not None:
@@ -81,6 +82,13 @@ class MCPStreamableHTTPServer:
                 task.cancel()
         if active:
             await asyncio.gather(*(call["task"] for call in active), return_exceptions=True)
+        modern_tasks = tuple(self._modern_tasks)
+        self._modern_tasks.clear()
+        for task in modern_tasks:
+            if not task.done():
+                task.cancel()
+        if modern_tasks:
+            await asyncio.gather(*modern_tasks, return_exceptions=True)
         self._sessions.clear()
         self._session_protocol_versions.clear()
         self._events.clear()
@@ -347,7 +355,10 @@ class MCPStreamableHTTPServer:
                 stream=extension.get("stream", False),
                 event_publisher=publish if use_sse else None,
             ))
+            self._modern_tasks.add(task)
+            task.add_done_callback(self._modern_tasks.discard)
             if use_sse:
+                self._sse_writers.add(writer)
                 writer.write((
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
@@ -390,6 +401,8 @@ class MCPStreamableHTTPServer:
                         task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
                     raise
+                finally:
+                    self._sse_writers.discard(writer)
                 return
             try:
                 payload = await task
