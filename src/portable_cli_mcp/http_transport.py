@@ -373,7 +373,7 @@ class MCPStreamableHTTPServer:
                         try:
                             event = await asyncio.wait_for(notifications.get(), 1.0)
                         except TimeoutError:
-                            writer.write(b": keep-alive\\n\\n")
+                            writer.write(b": keep-alive\n\n")
                             await writer.drain()
                             continue
                         data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
