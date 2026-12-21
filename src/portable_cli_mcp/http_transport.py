@@ -41,6 +41,7 @@ class MCPStreamableHTTPServer:
         self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, str] = {}
+        self._session_protocol_versions: dict[str, str] = {}
         self._events: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
         self._session_event_ids: dict[str, int] = {}
         self._event_condition = asyncio.Condition()
@@ -72,6 +73,7 @@ class MCPStreamableHTTPServer:
         if active:
             await asyncio.gather(*(call["task"] for call in active), return_exceptions=True)
         self._sessions.clear()
+        self._session_protocol_versions.clear()
         self._events.clear()
         self._session_event_ids.clear()
         for writer in tuple(self._sse_writers):
@@ -104,6 +106,7 @@ class MCPStreamableHTTPServer:
         last_event_id: int,
         token: str,
         session_id: str,
+        protocol_version: str,
     ) -> None:
         self._sse_writers.add(writer)
         cursor = last_event_id
@@ -452,7 +455,14 @@ class MCPStreamableHTTPServer:
                 if last_event_id > self._session_event_ids.get(session, 0):
                     await self._response(writer, 400, {"error": "Last-Event-ID is ahead of this session"})
                     return
-                await self._sse_stream(writer, last_event_id, token, session)
+                session_version = self._session_protocol_versions.get(session, "2025-03-26")
+                if headers.get("mcp-protocol-version") not in (None, session_version):
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version does not match session"})
+                    return
+                if session_version != "2025-03-26" and headers.get("mcp-protocol-version") != session_version:
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version is required"})
+                    return
+                await self._sse_stream(writer, last_event_id, token, session, session_version)
                 return
 
             if method == "DELETE":
@@ -460,7 +470,15 @@ class MCPStreamableHTTPServer:
                 if self._sessions.get(session) != token_digest:
                     await self._response(writer, 404)
                     return
+                session_version = self._session_protocol_versions.get(session, "2025-03-26")
+                if headers.get("mcp-protocol-version") not in (None, session_version):
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version does not match session"})
+                    return
+                if session_version != "2025-03-26" and headers.get("mcp-protocol-version") != session_version:
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version is required"})
+                    return
                 self._sessions.pop(session, None)
+                self._session_protocol_versions.pop(session, None)
                 self._events.pop(session, None)
                 self._session_event_ids.pop(session, None)
                 async with self._event_condition:
@@ -512,14 +530,33 @@ class MCPStreamableHTTPServer:
                 return
             rpc_id = message.get("id")
             session = headers.get("mcp-session-id")
-            response_headers = {
-                "MCP-Protocol-Version": headers.get("mcp-protocol-version", "2025-03-26")
-            }
+            requested_version = headers.get("mcp-protocol-version")
+            supported_legacy_versions = {"2025-03-26", "2025-06-18", "2025-11-25"}
+            if requested_version is not None and requested_version not in supported_legacy_versions:
+                await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
+                    "error": {"code": -32001, "message": "Unsupported protocol version",
+                              "data": {"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]}}})
+                return
+            if method_name == "initialize":
+                negotiated_version = requested_version or "2025-03-26"
+            else:
+                negotiated_version = self._session_protocol_versions.get(session or "")
+                if negotiated_version is None:
+                    await self._response(writer, 404, {"error": "valid MCP session required"})
+                    return
+                if requested_version is not None and requested_version != negotiated_version:
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version does not match session"})
+                    return
+                if negotiated_version != "2025-03-26" and requested_version is None:
+                    await self._response(writer, 400, {"error": "MCP-Protocol-Version is required"})
+                    return
+            response_headers = {"MCP-Protocol-Version": negotiated_version}
             if method_name == "initialize":
                 new_session = secrets.token_urlsafe(24)
                 self._sessions[new_session] = token_digest
+                self._session_protocol_versions[new_session] = negotiated_version
                 result = {
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": negotiated_version,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "portable-cli-mcp-connecter", "version": "0.1.0"},
                 }
