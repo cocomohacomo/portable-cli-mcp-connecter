@@ -57,7 +57,7 @@ def _mcp_tool_result(
     payload: Any, server_meta: dict[str, Any] | None = None, *, modern: bool = False
 ) -> dict[str, Any]:
     if isinstance(payload, dict) and (
-        isinstance(payload.get("content"), list) or payload.get("resultType") == "inputRequired"
+        isinstance(payload.get("content"), list) or payload.get("resultType") == "input_required"
     ):
         result = dict(payload)
     else:
@@ -69,7 +69,7 @@ def _mcp_tool_result(
         }
         if not modern:
             result["structuredContent"] = value
-    if modern and result.get("resultType") != "inputRequired":
+    if modern and result.get("resultType") != "input_required":
         result["resultType"] = "complete"
     if server_meta is not None:
         result.setdefault("_meta", server_meta)

@@ -95,7 +95,7 @@ class ConformanceGateway:
             if "elicitation" not in client_capabilities:
                 raise MissingRequiredClientCapability({"elicitation": {}})
             return {
-                "resultType": "inputRequired",
+                "resultType": "input_required",
                 "inputRequests": {
                     "user_name": {
                         "method": "elicitation/create",
