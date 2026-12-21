@@ -464,9 +464,11 @@ class MCPStreamableHTTPServer:
             await self._response(writer, 400, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32020, "message": "HeaderMismatch: Mcp-Method"}})
             return
-        accept_values = {item.strip().split(";", 1)[0].lower()
-                         for item in headers.get("accept", "").split(",")}
-        if not {"application/json", "text/event-stream"}.issubset(accept_values):
+        accept = headers.get("accept", "")
+        if (
+            not _accepts_media_type(accept, "application/json")
+            or not _accepts_media_type(accept, "text/event-stream")
+        ):
             await self._response(writer, 406, {"jsonrpc": "2.0", "id": rpc_id,
                 "error": {"code": -32600, "message": "Accept must include application/json and text/event-stream"}})
             return
