@@ -66,6 +66,17 @@ class RuntimeConfig:
                 raise ConfigError(f"adapter {name!r} contains a NUL byte")
 
 
+def resolve_under_root(root: Path, relative: str) -> Path:
+    """Resolve a configured path and reject symlink/path traversal outside the USB root."""
+    base = root.resolve()
+    target = (base / relative).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise ConfigError(f"Configured path escapes portable root: {relative}") from exc
+    return target
+
+
 def discover_portable_root(explicit: str | Path | None = None) -> Path:
     """Resolve the runtime root without relying on the current working directory."""
     candidate = explicit or os.environ.get("PORTABLE_CLI_MCP_HOME")
@@ -105,7 +116,7 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def load_config(root: Path) -> RuntimeConfig:
-    path = root / "config" / "runtime.json"
+    path = resolve_under_root(root, "config/runtime.json")
     if not path.exists():
         return RuntimeConfig()
     try:
@@ -117,7 +128,7 @@ def load_config(root: Path) -> RuntimeConfig:
 
 def initialize_layout(root: Path) -> None:
     for directory in ("config", "data", "sessions", "events", "artifacts", "logs", "backups"):
-        (root / directory).mkdir(parents=True, exist_ok=True)
+        resolve_under_root(root, directory).mkdir(parents=True, exist_ok=True)
     config_path = root / "config" / "runtime.json"
     if not config_path.exists():
         atomic_write_json(config_path, RuntimeConfig().__dict__)
