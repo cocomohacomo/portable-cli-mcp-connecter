@@ -551,7 +551,16 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 400, {"error": "invalid JSON-RPC message"})
                 return
 
-            if headers.get("mcp-protocol-version") == "2026-07-28":
+            request_params = message.get("params")
+            request_meta = request_params.get("_meta", {}) if isinstance(request_params, dict) else {}
+            body_protocol_version = (
+                request_meta.get("io.modelcontextprotocol/protocolVersion")
+                if isinstance(request_meta, dict) else None
+            )
+            if (
+                headers.get("mcp-protocol-version") == "2026-07-28"
+                or body_protocol_version == "2026-07-28"
+            ):
                 if method != "POST":
                     await self._response(writer, 405, {"error": "2026-07-28 Streamable HTTP requires POST"}, {"Allow": "POST"})
                     return
