@@ -69,22 +69,25 @@ and exits without Guardian having to kill it.
 - MCP `notifications/cancelled` is correlated to active tools/call requests by session and JSON-RPC request ID. The gateway asks the native adapter to cancel first; confirmed cancellation becomes CANCELLED, while an unconfirmed/error acknowledgement becomes UNKNOWN. The local call task is then stopped without overwriting that terminal state.
 - Current limitation: a raw HTTP disconnect is not itself interpreted as a cancellation notification. Official MCP conformance and cancellation fault-injection tests remain open.
 
+## MCP Streamable HTTP protocol profiles
+
+The transport now has two deliberately separated profiles:
+
+- 2026-07-28: stateless POST-only routing, no protocol session ID, no GET/DELETE event channel, mandatory `MCP-Protocol-Version` and `Mcp-Method` header/body matching, `Mcp-Name` validation for tools/call, and request-scoped SSE for progress/native stream events.
+- 2025-03-26 through 2025-11-25 compatibility: legacy initialize/session lifecycle, GET SSE, Last-Event-ID replay, DELETE session, and correlated notifications/cancelled.
+
+The modern profile is a compatibility implementation, not yet a conformance claim. Remaining work includes complete standard-header encoding/validation, unsupported-version negotiation, full schema/JSON-RPC error mapping, conformance fixtures, and deterministic disconnect cancellation tests. Modern profile support must not be inferred from legacy replay tests.
+
 ## Residual work register
 
 | Priority | Area | Remaining work | Acceptance evidence |
 |---|---|---|---|
-| P0 | Worker IPC | Connect Guardian startup handshake to authenticated IPC endpoint | Integration test starts a worker and verifies identity + secret |
-| P0 | Worker IPC | Implement supervisor-side worker proxy for invoke, stream, cancel, health, shutdown | Contract tests against a fake worker |
-| P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
-| P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
-| P0 | Lifecycle | Verify Windows Job Object descendant cleanup and POSIX process-group cleanup under abrupt Guardian termination | Windows descendant fault-injection + POSIX process-group tests |
-| P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and HTTP disconnect/cancellation fault injection | official protocol conformance suite + disconnect fault injection |
-| P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
-| P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
+| P0-1 | Windows process lifecycle | [implemented] CREATE_SUSPENDED + Job assignment + primary-thread resume; remaining: abrupt Guardian termination with descendant tree | Windows CI regression plus Guardian fault-injection test |
+| P0-2 | MCP Streamable HTTP | [partial] 2026-07-28 stateless POST profile and 2025-03-26..2025-11-25 stateful compatibility path; remaining: full schema/header validation, conformance fixtures, SSE disconnect cancellation and protocol negotiation | Official MCP 2026-07-28 and legacy transport conformance suites |
+| P0-3 | Worker RPC | [implemented/validation pending] bounded pull queues, idle lease, generation fencing, idempotent stream slot release; remaining: concurrent terminal/close/expiry fault injection, parent death, delayed/duplicate terminal frames and deadline propagation | deterministic race tests and worker kill/restart fault injection |
 | P1 | Claude | Complete SDK permission callbacks, hooks, tools, MCP controls, and full session-store/subagent coverage | SDK fake + authenticated live CLI tests |
-| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods and test cancellation outcomes | ACP conformance fixture tests |
-| P1 | Security | Bind ApprovalBroker to all provider permission requests and audit decisions | allow/deny/expiry/race tests |
-| P1 | Security | Credential vault, rotation, revocation, backup and recovery | threat-model and recovery tests |
+| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods | ACP conformance fixture tests |
+| P1 | Security | Credential lifecycle, rotation, revocation, backup and recovery | threat-model and recovery tests |
 | P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
 | P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
 | P2 | Portability | USB filesystem, sudden removal, safe-eject and WAL compatibility | physical test matrix |
