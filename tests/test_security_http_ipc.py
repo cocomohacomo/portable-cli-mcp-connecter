@@ -85,7 +85,13 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, method, path, headers, payload=None):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         body = b"" if payload is None else json.dumps(payload).encode()
-        headers = {**headers, "Content-Length": str(len(body))}
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            **headers,
+            "Content-Length": str(len(body)),
+        }
+        if headers.get("Mcp-Session-Id") and "MCP-Protocol-Version" not in headers:
+            headers["MCP-Protocol-Version"] = "2025-03-26"
         writer.write((f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n" +
                       "".join(f"{k}: {v}\r\n" for k,v in headers.items()) + "\r\n").encode() + body)
         await writer.drain()

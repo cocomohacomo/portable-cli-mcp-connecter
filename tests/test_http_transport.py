@@ -10,6 +10,7 @@ class FakeGateway:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.cancelled = False
+        self.shutdown_cancelled = asyncio.Event()
 
         class FakeStore:
             def get_run_by_request_id(inner_self, request_id):
@@ -87,6 +88,7 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             headers.extend(["Content-Type: application/json", f"Content-Length: {len(raw)}"])
         if session:
             headers.append(f"Mcp-Session-Id: {session}")
+            headers.append("MCP-Protocol-Version: 2025-03-26")
         if last_event_id is not None:
             headers.append(f"Last-Event-ID: {last_event_id}")
         writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + raw)
