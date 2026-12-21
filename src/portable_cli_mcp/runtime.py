@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import RuntimeConfig, load_config
 from .store import StateStore
+from .instance_lock import InstanceLock
 from .supervisor import ChildSpec, Supervisor
 
 
@@ -26,21 +27,33 @@ class Runtime:
             specs, shutdown_grace_seconds=self.config.shutdown_grace_seconds
         )
         self.recovered_runs = 0
+        self.instance_lock = InstanceLock(self.root / self.config.data_dir / 'runtime.lock')
+        self._started = False
 
     async def start(self) -> None:
-        integrity = self.store.integrity_check()
-        if integrity != ["ok"]:
-            raise RuntimeError(f"State store integrity check failed: {integrity}")
-        # A previous process may have been killed without recording its outcome.
-        # Never restart a non-idempotent provider operation automatically.
-        self.recovered_runs = self.store.mark_interrupted_unknown()
-        await self.supervisor.start()
+        self.instance_lock.acquire()
+        try:
+            integrity = self.store.integrity_check()
+            if integrity != ["ok"]:
+                raise RuntimeError(f"State store integrity check failed: {integrity}")
+            # A previous process may have been killed without recording its outcome.
+            # Never restart a non-idempotent provider operation automatically.
+            self.recovered_runs = self.store.mark_interrupted_unknown()
+            await self.supervisor.start()
+            self._started = True
+        except BaseException:
+            self.instance_lock.release()
+            raise
 
     async def stop(self) -> Path:
-        await self.supervisor.stop()
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        backup = self.root / self.config.backup_dir / f"runtime-{stamp}.sqlite3"
-        return self.store.backup(backup)
+        try:
+            await self.supervisor.stop()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = self.root / self.config.backup_dir / f"runtime-{stamp}.sqlite3"
+            return self.store.backup(backup)
+        finally:
+            self._started = False
+            self.instance_lock.release()
 
     def health(self) -> dict[str, object]:
         integrity = self.store.integrity_check()
