@@ -60,6 +60,7 @@ class MCPGatewayService:
                         "properties": {
                             "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
                             "session_id": {"type": ["string", "null"]},
+                            "timeout_seconds": {"type": "number", "minimum": 0.05, "maximum": 3600},
                             "arguments": dict(capability.input_schema),
                         },
                         "required": ["request_id", "arguments"],
@@ -94,6 +95,7 @@ class MCPGatewayService:
             operation=capability.capability_id,
             payload=payload,
             session_id=arguments.get("session_id"),
+            timeout_seconds=arguments.get("timeout_seconds"),
         )
         run, result, created = await self.bridge.execute(provider_id, request)
         return {
