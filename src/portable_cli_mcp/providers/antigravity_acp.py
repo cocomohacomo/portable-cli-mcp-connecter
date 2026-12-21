@@ -250,7 +250,7 @@ class AntigravityACPAdapter:
             })
         task = asyncio.create_task(run_prompt())
         try:
-            while not task.done():
+            while not task.done() or not client._notifications.empty():
                 try:
                     message = await client.next_notification(timeout=0.2)
                 except asyncio.TimeoutError:
