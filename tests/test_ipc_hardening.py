@@ -49,7 +49,7 @@ class AuthenticatedIPCHardeningTests(unittest.IsolatedAsyncioTestCase):
             writer.write((json.dumps({
                 "jsonrpc": "2.0", "id": "bad-auth", "auth": "wrong",
                 "method": "echo", "params": {},
-            }) + "\\n").encode())
+            }) + "\n").encode())
             await writer.drain()
             response = json.loads(await asyncio.wait_for(reader.readline(), 1))
             self.assertEqual(response["id"], "bad-auth")
@@ -73,7 +73,7 @@ class AuthenticatedIPCHardeningTests(unittest.IsolatedAsyncioTestCase):
             writer.write((json.dumps({
                 "jsonrpc": "2.0", "id": "large", "auth": SECRET,
                 "method": "count", "params": {"padding": "x" * 512},
-            }) + "\\n").encode())
+            }) + "\n").encode())
             await writer.drain()
             await asyncio.wait_for(reader.readline(), 1)
             self.assertEqual(calls, 0)
