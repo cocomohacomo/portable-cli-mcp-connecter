@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .config import ConfigError, discover_portable_root, initialize_layout, load_config
 from .store import StateStore
+from .runtime import Runtime
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -20,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("init", help="Create the portable directory layout and default config")
     commands.add_parser("doctor", help="Validate configuration and persistent state")
     commands.add_parser("status", help="Show local runtime readiness")
+    commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
     return parser
 
 
@@ -32,17 +35,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Initialized portable runtime at {root}")
             return 0
         config = load_config(root)
-        store = StateStore(root / config.data_dir / "runtime.sqlite3",
-                           busy_timeout_ms=config.store_busy_timeout_ms)
-        integrity = store.integrity_check()
-        report = {
+        runtime = Runtime(root, config)
+        if args.command == "supervise":
+            asyncio.run(_supervise(runtime))
+            return 0
+        report = runtime.health()
+        report.update({
             "version": __version__,
             "root": str(root),
-            "state_store": "ok" if integrity == ["ok"] else "error",
-            "database_integrity": integrity,
             "adapters_configured": sorted(config.adapters),
-            "ready": integrity == ["ok"],
-        }
+        })
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ready"] else 2
     except (ConfigError, OSError, RuntimeError) as exc:
@@ -52,3 +54,23 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
+async def _supervise(runtime: Runtime) -> None:
+    import signal
+
+    loop = asyncio.get_running_loop()
+    stopped = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stopped.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    await runtime.start()
+    print(json.dumps(runtime.health(), ensure_ascii=False), flush=True)
+    try:
+        await stopped.wait()
+    finally:
+        backup = await runtime.stop()
+        print(json.dumps({"state": "stopped", "backup": str(backup)}, ensure_ascii=False), flush=True)
