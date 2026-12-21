@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         })
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ready"] else 2
-    except (ConfigError, OSError, RuntimeError, sqlite3.Error) as exc:
+    except (ConfigError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         print(f"portable-cli-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
