@@ -138,6 +138,43 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         await writer.wait_closed()
 
 
+
+    async def test_2026_accepts_bounded_chunked_request_body(self):
+        body = {
+            "jsonrpc": "2.0", "id": "chunked-discover", "method": "server/discover",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }},
+        }
+        raw = json.dumps(body).encode()
+        split = len(raw) // 2
+        chunks = (
+            f"{split:X}\r\n".encode() + raw[:split] + b"\r\n"
+            + f"{len(raw)-split:X}\r\n".encode() + raw[split:] + b"\r\n0\r\n\r\n"
+        )
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write((
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Authorization: Bearer test-token\r\nContent-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        ).encode() + chunks)
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        headers = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.lower()] = value.strip()
+        response = json.loads(await reader.readexactly(int(headers["content-length"])))
+        self.assertEqual(int(head.split(b" ", 2)[1]), 200)
+        self.assertEqual(response["id"], "chunked-discover")
+        writer.close()
+        await writer.wait_closed()
+
     async def test_2026_body_version_without_required_header_is_header_mismatch(self):
         body = {
             "jsonrpc": "2.0", "id": "modern-missing-header", "method": "server/discover",
