@@ -264,10 +264,14 @@ class AntigravityACPAdapter:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            self._active_sessions.pop(request.request_id, None)
 
     async def cancel(self, request_id: str) -> bool:
-        # ACP cancellation is session-scoped; request correlation is held by bridge.
-        return False
+        session_id = self._active_sessions.get(request_id)
+        if session_id is None or self.client is None:
+            return False
+        await self.client.notify("session/cancel", {"sessionId": session_id})
+        return True
 
     async def health(self) -> AdapterHealth:
         alive = self.client is not None and self.client.process is not None and self.client.process.returncode is None
