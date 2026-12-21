@@ -36,6 +36,30 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(guardian.wait(), timeout=5)
         self.assertEqual(guardian.returncode, 0)
 
+
+    async def test_guardian_worker_startup_payload_and_readiness_are_pipe_delivered(self):
+        code = (
+            "import json,sys; cfg=json.loads(sys.stdin.readline()); "
+            "print(json.dumps({'ready': True, 'port': 43210, "
+            "'identity': {'provider_id': cfg['provider_id'], 'pid': 1, "
+            "'generation': 'test-generation', 'protocol_version': 1}}), flush=True); "
+            "sys.stdin.read()"
+        )
+        supervisor = Supervisor([
+            ChildSpec(
+                name="worker-test", argv=(sys.executable, "-c", code),
+                startup_payload={"provider_id": "fake", "ipc_secret": "x" * 48},
+                startup_timeout_seconds=5, max_restarts=0,
+            )
+        ], shutdown_grace_seconds=1)
+        await supervisor.start()
+        status = supervisor.statuses[0]
+        self.assertEqual(status.state, "running")
+        self.assertEqual(status.worker["port"], 43210)
+        self.assertEqual(status.worker["identity"]["provider_id"], "fake")
+        await supervisor.stop()
+        self.assertEqual(supervisor.statuses[0].state, "stopped")
+
     async def test_restart_budget_is_bounded(self):
         supervisor = Supervisor([
             ChildSpec(name="short-lived", argv=(sys.executable, "-c", "raise SystemExit(7)"),
