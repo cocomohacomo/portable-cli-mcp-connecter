@@ -124,7 +124,7 @@ class AuthenticatedIPCServer:
                         }
                     writer.write(_encode_frame(response, self.max_message_bytes))
                     await writer.drain()
-            except (ConnectionError, asyncio.CancelledError):
+            except (IPCError, ConnectionError, asyncio.CancelledError):
                 pass
             finally:
                 writer.close()
