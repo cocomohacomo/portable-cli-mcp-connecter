@@ -19,9 +19,11 @@ This batch advances the second implementation stage from a registry-only contrac
 - Per-provider concurrency is bounded.
 - Invocation and stream timeouts are enforced.
 - Shutdown waits for in-flight operations before closing adapters.
+- A queued request cancelled before obtaining an execution slot is prevented from starting later.
 - SessionEventBridge persists run admission, provider events, and results.
 - Duplicate request IDs are not executed again.
-- Timeout, cancellation, and uncertain provider outcomes are recorded as UNKNOWN.
+- Timeout, cancellation, consumer disconnect, and uncertain provider outcomes are recorded as UNKNOWN.
+- Concurrent cancellation/completion races preserve terminal outcomes; a late provider result cannot overwrite a confirmed cancellation.
 - Completion/cancellation races are reconciled so a confirmed cancellation is not overwritten by a late provider result.
 
 ### MCP gateway service layer
