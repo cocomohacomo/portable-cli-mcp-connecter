@@ -19,6 +19,12 @@ def _read_commands(events: queue.Queue[str | None]) -> None:
         events.put(None)
 
 
+async def _drain_stdout(reader: asyncio.StreamReader) -> None:
+    """Continuously drain worker logs after consuming its readiness frame."""
+    while await reader.read(65536):
+        pass
+
+
 async def _stop_child(process: asyncio.subprocess.Process, grace: float) -> None:
     if process.returncode is not None:
         return
@@ -63,6 +69,7 @@ async def _main() -> int:
     if first is None:
         return 70
     child = None
+    stdout_drain: asyncio.Task | None = None
     try:
         spec: dict[str, Any] = json.loads(first)
         argv = spec["argv"]
@@ -91,12 +98,17 @@ async def _main() -> int:
             worker_ready = json.loads(line.decode("utf-8"))
             if not isinstance(worker_ready, dict) or worker_ready.get("ready") is not True:
                 raise RuntimeError("worker failed readiness handshake")
+            # The first line is the readiness frame. Drain all subsequent stdout
+            # so SDK/provider diagnostics cannot fill the pipe and deadlock shutdown.
+            stdout_drain = asyncio.create_task(_drain_stdout(child.stdout))
         grace = float(spec.get("shutdown_grace_seconds", 8.0))
         print(json.dumps({"ready": True, "pid": child.pid, "worker": worker_ready},
                          separators=(",", ":")), flush=True)
     except Exception as exc:
         if child is not None:
             await _stop_child(child, 1.0)
+        if stdout_drain is not None:
+            await asyncio.gather(stdout_drain, return_exceptions=True)
         print(json.dumps({"error": type(exc).__name__}), flush=True)
         return 71
 
@@ -108,7 +120,11 @@ async def _main() -> int:
             continue
         if command is None or command.strip().upper() == "STOP":
             await _stop_child(child, grace)
+            if stdout_drain is not None:
+                await asyncio.gather(stdout_drain, return_exceptions=True)
             return 0
+    if stdout_drain is not None:
+        await asyncio.gather(stdout_drain, return_exceptions=True)
     return int(child.returncode or 0)
 
 
