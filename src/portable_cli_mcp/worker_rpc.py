@@ -65,6 +65,7 @@ class AdapterWorkerRPCServer:
         self.stream_queue_size = stream_queue_size
         self._manifest: ProviderCapabilities | None = None
         self._streams: dict[str, tuple[asyncio.Queue, asyncio.Task]] = {}
+        self._adapter_closed = False
         self._stream_slots = asyncio.Semaphore(max_streams)
         self._server = AuthenticatedIPCServer({
             "adapter.describe": self._describe,
@@ -160,9 +161,12 @@ class AdapterWorkerRPCServer:
         return True
 
     async def _close_adapter(self, _params: dict[str, Any]) -> bool:
+        if self._adapter_closed:
+            return True
         for stream_id in tuple(self._streams):
             await self._stream_close({"stream_id": stream_id})
         await self.adapter.close()
+        self._adapter_closed = True
         return True
 
     async def close(self) -> None:
