@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from typing import Any
+from typing import Any, Callable
 
 from .gateway import MCPGatewayService, GatewayAuthorizationError
 
@@ -22,13 +22,15 @@ class MCPHTTPError(RuntimeError):
 
 class MCPStreamableHTTPServer:
     def __init__(self, gateway: MCPGatewayService, *, host: str = "127.0.0.1",
-                 port: int = 8765, max_body_bytes: int = 1_000_000) -> None:
+                 port: int = 8765, max_body_bytes: int = 1_000_000,
+                 token_validator: Callable[[str], bool] | None = None) -> None:
         if host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("MCP HTTP must bind to loopback; remote access requires a secured tunnel")
         if not 1 <= port <= 65535:
             raise ValueError("port must be 1..65535")
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
+        self.token_validator = token_validator or (lambda _token: False)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: set[str] = set()
 
@@ -93,6 +95,10 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 401, {"error": "bearer token required"},
                                      {"WWW-Authenticate": "Bearer"}); return
             token = auth[7:].strip()
+            if not self.token_validator(token):
+                await self._response(writer, 401, {"error": "invalid or expired bearer token"},
+                                     {"WWW-Authenticate": "Bearer"})
+                return
             try:
                 length = int(headers.get("content-length", "-1"))
             except ValueError:
