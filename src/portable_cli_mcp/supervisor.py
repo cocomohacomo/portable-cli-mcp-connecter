@@ -113,10 +113,9 @@ class Supervisor:
                 if spec.startup_payload is not None:
                     request["startup_payload"] = dict(spec.startup_payload)
                     request["startup_timeout"] = spec.startup_timeout_seconds
-                }
                 guardian.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
                 await guardian.stdin.drain()
-                line = await asyncio.wait_for(guardian.stdout.readline(), timeout=10.0)
+                line = await asyncio.wait_for(guardian.stdout.readline(), timeout=spec.startup_timeout_seconds + 5.0)
                 if not line:
                     raise RuntimeError("guardian exited before adapter became ready")
                 handshake = json.loads(line.decode("utf-8"))
