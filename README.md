@@ -35,7 +35,6 @@ portable-cli-mcp --root ./portable-runtime status
 ```json
 {
   "schema_version": 1,
-  "max_parallel_adapters": 2,
   "shutdown_grace_seconds": 8.0,
   "store_busy_timeout_ms": 5000,
   "data_dir": "data",
