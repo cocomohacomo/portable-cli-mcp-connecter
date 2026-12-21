@@ -124,8 +124,8 @@ async def _serve(runtime: Runtime, host: str, port: int) -> None:
     try:
         await server.start()
         print(json.dumps({"state": "serving", "address": f"{host}:{port}",
-                          "transport": "MCP Streamable HTTP JSON mode",
-                          "sse": "not implemented"}, ensure_ascii=False), flush=True)
+                          "transport": "MCP Streamable HTTP JSON/SSE",
+                          "sse": "authenticated session event stream with Last-Event-ID replay"}, ensure_ascii=False), flush=True)
         await stopped.wait()
     finally:
         await server.close()
