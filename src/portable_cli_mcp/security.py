@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -37,12 +38,16 @@ class TokenBroker:
                 expires_at REAL, revoked_at REAL)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_access_tokens_expiry ON access_tokens(expires_at)")
 
+    @contextmanager
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA synchronous=FULL")
-        return db
+        try:
+            yield db
+        finally:
+            db.close()
 
     @staticmethod
     def _digest(token: str) -> str:
@@ -106,13 +111,23 @@ class ApprovalBroker:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.poll_interval = poll_interval
-        with sqlite3.connect(self.path) as db:
+        with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS approvals(
                 approval_id TEXT PRIMARY KEY, provider TEXT NOT NULL, request_id TEXT NOT NULL,
                 details_json TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL,
                 expires_at REAL NOT NULL, decided_at REAL, decision_json TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state,created_at)")
+
+    @contextmanager
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=FULL")
+        try:
+            yield db
+        finally:
+            db.close()
 
     async def request(self, provider: str, request_id: str, details: dict[str, Any],
                       *, timeout: float = 120.0) -> dict[str, Any]:
