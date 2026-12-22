@@ -35,6 +35,28 @@ class ConfigTests(unittest.TestCase):
                 }}}}
             })
 
+    def test_rejects_invalid_native_provider_option_types_and_bounds(self):
+        invalid_claude = (
+            {"max_turns": True},
+            {"max_turns": 0},
+            {"setting_sources": ["host-global"]},
+            {"approval_timeout": float("inf")},
+            {"max_budget_usd": 0},
+            {"allowed_tools": "Bash"},
+        )
+        for options in invalid_claude:
+            with self.subTest(options=options), self.assertRaises(ConfigError):
+                RuntimeConfig.from_mapping({"workers": {"claude": {"options": options}}})
+        invalid_antigravity = (
+            {"args": "agy acp"},
+            {"request_timeout": float("nan")},
+            {"approval_timeout": 0},
+            {"command": ""},
+        )
+        for options in invalid_antigravity:
+            with self.subTest(options=options), self.assertRaises(ConfigError):
+                RuntimeConfig.from_mapping({"workers": {"antigravity": {"options": options}}})
+
     def test_rejects_path_escape_and_shell_string(self):
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"data_dir": "../outside"})
