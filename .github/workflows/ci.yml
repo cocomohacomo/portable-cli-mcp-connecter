@@ -77,6 +77,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     runs-on: macos-latest
@@ -91,14 +92,13 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   test:
-    needs: test-macos
-    if: ${{ !cancelled() && (needs.test-macos.result == 'success' || needs.test-macos.result == 'failure') }}
     concurrency:
       group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}-${{ matrix.python-version }}
       cancel-in-progress: true
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
