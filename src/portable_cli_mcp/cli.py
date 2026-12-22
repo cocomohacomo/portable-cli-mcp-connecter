@@ -37,6 +37,15 @@ def build_parser() -> argparse.ArgumentParser:
     decide.add_argument("approval_id")
     decide.add_argument("--allow", action="store_true", help="Approve (default is deny)")
     decide.add_argument("--decision-json", help="Optional JSON object with structured elicitation content")
+    credential_set = commands.add_parser("credential-set", help="Store a secret in the host OS secure credential store")
+    credential_set.add_argument("provider")
+    credential_set.add_argument("credential_id")
+    credential_check = commands.add_parser("credential-check", help="Check whether a host credential exists without revealing it")
+    credential_check.add_argument("provider")
+    credential_check.add_argument("credential_id")
+    credential_delete = commands.add_parser("credential-delete", help="Delete a host credential")
+    credential_delete.add_argument("provider")
+    credential_delete.add_argument("credential_id")
     return parser
 
 
@@ -84,6 +93,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "approval-list":
             print(json.dumps(runtime.approval_broker.pending(), ensure_ascii=False, indent=2))
             return 0
+        if args.command in {"credential-set", "credential-check", "credential-delete"}:
+            from getpass import getpass
+            from .security import HostCredentialBroker
+            broker = HostCredentialBroker()
+            if args.command == "credential-set":
+                secret = getpass("Credential (input hidden): ")
+                confirmation = getpass("Confirm credential: ")
+                if not secret or secret != confirmation:
+                    raise ValueError("credential is empty or confirmation did not match")
+                broker.set(args.provider, args.credential_id, secret)
+                print(json.dumps({"stored": True, "provider": args.provider,
+                                  "credential_id": args.credential_id}))
+                return 0
+            if args.command == "credential-check":
+                exists = broker.exists(args.provider, args.credential_id)
+                print(json.dumps({"exists": exists, "provider": args.provider,
+                                  "credential_id": args.credential_id}))
+                return 0 if exists else 2
+            deleted = broker.delete(args.provider, args.credential_id)
+            print(json.dumps({"deleted": deleted, "provider": args.provider,
+                              "credential_id": args.credential_id}))
+            return 0 if deleted else 2
         if args.command == "approval-decide":
             decision = None
             if args.decision_json:
