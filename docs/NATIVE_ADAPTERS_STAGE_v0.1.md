@@ -57,3 +57,30 @@ unknown/partial operations.
 - Provider adapters are still not auto-registered by Runtime configuration. The IPC
   primitive and HTTP gateway are present, but process-isolated provider routing remains
   a subsequent integration stage.
+
+
+## Provider parity batch A
+
+### Claude Agent SDK
+
+- The adapter now builds one shared SDK options object for new and resumed sessions.
+- Portable runtime options can configure MCP server definitions, tool grants/exclusions, setting-source isolation, and strict MCP configuration.
+- SDK `can_use_tool` permission callbacks are connected to the durable ApprovalBroker. The adapter uses the SDK's public permission result types and denies when no explicit approval is received before expiry.
+- The SDK's `allowed_tools` option is not a strict allowlist. It adds tools to the automatically permitted set; `disallowed_tools` is the explicit block list.
+- Default `setting_sources=[]` prevents ambient user/project settings from being loaded. MCP configuration is strict by default.
+- MCP server environment blocks and credential-like fields are rejected from portable JSON configuration. Secrets must remain host-managed.
+- HookMatcher callbacks can be supplied by in-process adapter users. Arbitrary Python callback objects are not serialized from portable JSON worker configuration and remain an integration boundary.
+
+### Antigravity ACP
+
+- The client negotiates ACP v1 and advertises its filesystem read/write capabilities. It answers `fs/read_text_file` and `fs/write_text_file` requests using absolute paths confined to the current session's workspace root. New-session working directories must themselves be inside the configured workspace root.
+- ACP v2 removes these client-side filesystem methods; this adapter deliberately pins protocol v1 and does not claim v2 support.
+- File reads and writes are UTF-8 and limited to 2 MiB. Writes require an explicit ApprovalBroker decision and use fsync plus atomic replacement.
+- Approval records contain the workspace path, content hash, and byte count, not file contents.
+- Workspace path traversal and symlink escapes are rejected. Filesystem failures are returned as JSON-RPC errors rather than successful results containing error-shaped data.
+- ACP terminal lifecycle, file-diff semantics, and complete session/update translation remain unavailable. Their capability status must stay UNKNOWN until protocol-specific handlers and behavioral tests exist.
+
+### Verification status
+
+- Fake-provider tests cover SDK permission allow/deny, SDK option forwarding, ACP workspace read/write, line slicing, size bounds, path escape rejection, and denied writes.
+- Live provider validation still requires a locally installed Claude Agent SDK and an authenticated Antigravity CLI. Fake-provider tests do not establish complete feature parity.

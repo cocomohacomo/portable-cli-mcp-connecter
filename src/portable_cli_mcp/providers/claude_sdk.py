@@ -34,12 +34,25 @@ class ClaudeAgentSDKAdapter:
 
     def __init__(self, *, cwd: str | None = None, permission_mode: str | None = None,
                  model: str | None = None, max_turns: int | None = None,
-                 hooks: Mapping[str, Any] | None = None) -> None:
+                 hooks: Mapping[str, Any] | None = None,
+                 approval_broker: Any | None = None, approval_timeout: float = 120.0,
+                 allowed_tools: list[str] | None = None,
+                 disallowed_tools: list[str] | None = None,
+                 mcp_servers: Mapping[str, Any] | None = None,
+                 setting_sources: list[str] | None = None,
+                 strict_mcp_config: bool = True) -> None:
         self.cwd = cwd
         self.permission_mode = permission_mode
         self.model = model
         self.max_turns = max_turns
         self._hooks = dict(hooks or {})
+        self.approval_broker = approval_broker
+        self.approval_timeout = approval_timeout
+        self.allowed_tools = list(allowed_tools or [])
+        self.disallowed_tools = list(disallowed_tools or [])
+        self.mcp_servers = dict(mcp_servers or {})
+        self.setting_sources = list(setting_sources) if setting_sources is not None else []
+        self.strict_mcp_config = bool(strict_mcp_config)
         self._sdk: Any = None
         self._client: Any = None
         self._lock = asyncio.Lock()
@@ -92,19 +105,55 @@ class ClaudeAgentSDKAdapter:
         self._client_type = ClaudeSDKClient
         self._started = True
 
-    def _new_client(self):
-        options: dict[str, Any] = {}
+    async def _permission_callback(self, tool_name: str, input_data: dict[str, Any], context: Any):
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        if self.approval_broker is None:
+            return PermissionResultDeny(message="No approval bridge is configured")
+        request_id = self._active_request or self._session_id or "claude"
+        try:
+            decision = await self.approval_broker.request(
+                "claude", request_id,
+                {"tool_name": tool_name, "input": _plain(input_data),
+                 "suggestions": _plain(getattr(context, "suggestions", ()))},
+                timeout=self.approval_timeout,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return PermissionResultDeny(message="Approval expired or was not received")
+        if decision.get("allow") is True:
+            return PermissionResultAllow()
+        return PermissionResultDeny(message="Tool call denied by the approval bridge")
+
+    def _build_options(self, *, resume: str | None = None):
+        options: dict[str, Any] = {
+            "setting_sources": self.setting_sources,
+            "strict_mcp_config": self.strict_mcp_config,
+        }
         if self.cwd is not None:
             options["cwd"] = self.cwd
         if self.permission_mode is not None:
             options["permission_mode"] = self.permission_mode
+        elif self.approval_broker is not None:
+            options["permission_mode"] = "default"
         if self.model is not None:
             options["model"] = self.model
         if self.max_turns is not None:
             options["max_turns"] = self.max_turns
         if self._hooks:
             options["hooks"] = self._hooks
-        return self._client_type(options=self._options_type(**options))
+        if self.allowed_tools:
+            options["allowed_tools"] = self.allowed_tools
+        if self.disallowed_tools:
+            options["disallowed_tools"] = self.disallowed_tools
+        if self.mcp_servers:
+            options["mcp_servers"] = self.mcp_servers
+        if self.approval_broker is not None:
+            options["can_use_tool"] = self._permission_callback
+        if resume is not None:
+            options["resume"] = resume
+        return self._options_type(**options)
+
+    def _new_client(self):
+        return self._client_type(options=self._build_options())
 
     async def _connect(self):
         if not self._started:
@@ -241,18 +290,7 @@ class ClaudeAgentSDKAdapter:
             old, self._client = self._client, None
             if old is not None:
                 await old.disconnect()
-            options: dict[str, Any] = {"resume": session_id}
-            if self.cwd is not None:
-                options["cwd"] = self.cwd
-            if self.model is not None:
-                options["model"] = self.model
-            if self.permission_mode is not None:
-                options["permission_mode"] = self.permission_mode
-            if self.max_turns is not None:
-                options["max_turns"] = self.max_turns
-            if self._hooks:
-                options["hooks"] = self._hooks
-            self._client = self._client_type(options=self._options_type(**options))
+            self._client = self._client_type(options=self._build_options(resume=session_id))
             await self._client.connect()
             self._session_id = session_id
             return AdapterResult(request.request_id, "completed", {"resumed": True}, session_id)

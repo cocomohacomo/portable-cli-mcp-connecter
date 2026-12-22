@@ -92,6 +92,112 @@ class NativeAdapterTests(unittest.TestCase):
                 ))
         asyncio.run(run())
 
+
+    def test_claude_permission_bridge_fails_closed_and_uses_durable_approval(self):
+        async def run():
+            class Broker:
+                def __init__(self, decision):
+                    self.decision = decision
+                    self.calls = []
+                async def request(self, provider, request_id, details, *, timeout):
+                    self.calls.append((provider, request_id, details, timeout))
+                    return self.decision
+
+            adapter = ClaudeAgentSDKAdapter(approval_timeout=7)
+            adapter._active_request = "run-1"
+            import types
+            fake_sdk = types.ModuleType("claude_agent_sdk")
+            class Allow:
+                def __init__(self): self.behavior = "allow"
+            class Deny:
+                def __init__(self, message=""): self.behavior, self.message = "deny", message
+            fake_sdk.PermissionResultAllow = Allow
+            fake_sdk.PermissionResultDeny = Deny
+            original = sys.modules.get("claude_agent_sdk")
+            sys.modules["claude_agent_sdk"] = fake_sdk
+            try:
+                denied = await adapter._permission_callback("Bash", {"command": "rm -rf /"}, None)
+                self.assertEqual(denied.behavior, "deny")
+                broker = Broker({"allow": True})
+                adapter.approval_broker = broker
+                allowed = await adapter._permission_callback("Read", {"file_path": "README.md"}, None)
+                self.assertEqual(allowed.behavior, "allow")
+                self.assertEqual(broker.calls[0][0:2], ("claude", "run-1"))
+                self.assertEqual(broker.calls[0][3], 7)
+            finally:
+                if original is None:
+                    sys.modules.pop("claude_agent_sdk", None)
+                else:
+                    sys.modules["claude_agent_sdk"] = original
+        asyncio.run(run())
+
+    def test_claude_options_include_hooks_tools_mcp_and_isolated_settings(self):
+        adapter = ClaudeAgentSDKAdapter(
+            hooks={"PreToolUse": []}, allowed_tools=["Read"],
+            disallowed_tools=["Bash"], mcp_servers={"local": {"command": "mcp", "args": []}},
+        )
+        class Options:
+            def __init__(self, **kwargs): self.kwargs = kwargs
+        adapter._options_type = Options
+        options = adapter._build_options()
+        self.assertEqual(options.kwargs["hooks"], {"PreToolUse": []})
+        self.assertEqual(options.kwargs["allowed_tools"], ["Read"])
+        self.assertEqual(options.kwargs["disallowed_tools"], ["Bash"])
+        self.assertEqual(options.kwargs["mcp_servers"]["local"]["command"], "mcp")
+        self.assertEqual(options.kwargs["setting_sources"], [])
+        self.assertTrue(options.kwargs["strict_mcp_config"])
+
+    def test_antigravity_filesystem_requests_are_workspace_confined(self):
+        async def run():
+            import tempfile
+            from pathlib import Path
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "input.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+                class AllowWrites:
+                    async def request(self, provider, request_id, details, *, timeout):
+                        return {"allow": True}
+                adapter = AntigravityACPAdapter(workspace=str(root), approval_broker=AllowWrites())
+                adapter._sessions.add("session-1")
+                adapter._session_roots["session-1"] = root
+                read = await adapter._handle_server_request("fs/read_text_file", {
+                    "sessionId": "session-1", "path": str(root / "input.txt"), "line": 2, "limit": 1,
+                })
+                self.assertEqual(read["content"], "two\n")
+                written = await adapter._handle_server_request("fs/write_text_file", {
+                    "sessionId": "session-1", "path": str(root / "nested/output.txt"), "content": "safe",
+                })
+                self.assertEqual(written, {})
+                self.assertEqual((root / "nested/output.txt").read_text(), "safe")
+                class DenyWrites:
+                    async def request(self, provider, request_id, details, *, timeout):
+                        return {"allow": False}
+                adapter.approval_broker = DenyWrites()
+                from portable_cli_mcp.providers.antigravity_acp import ACPProtocolError
+                with self.assertRaises(ACPProtocolError):
+                    await adapter._handle_server_request("fs/write_text_file", {
+                        "sessionId": "session-1", "path": str(root / "nested/denied.txt"), "content": "must-not-write",
+                    })
+                self.assertFalse((root / "nested/denied.txt").exists())
+                from portable_cli_mcp.providers.antigravity_acp import ACPProtocolError
+                with self.assertRaises(ACPProtocolError):
+                    await adapter._handle_server_request("fs/read_text_file", {
+                        "sessionId": "session-1", "path": str(root.parent / "outside.txt"),
+                    })
+                with self.assertRaises(ACPProtocolError):
+                    await adapter._handle_server_request("fs/read_text_file", {
+                        "sessionId": "session-1", "path": "relative.txt",
+                    })
+                with self.assertRaises(ACPProtocolError):
+                    await adapter._handle_server_request("fs/read_text_file", {
+                        "sessionId": "unknown-session", "path": str(root / "input.txt"),
+                    })
+                with self.assertRaises(ACPProtocolError):
+                    await adapter._handle_server_request("fs/write_text_file", {
+                        "sessionId": "session-1", "path": str(root / "large.txt"), "content": "x" * (2 * 1024 * 1024 + 1),
+                    })
+        asyncio.run(run())
+
     def test_antigravity_manifest_is_fail_closed(self):
         async def run():
             manifest = await AntigravityACPAdapter().detect_capabilities()

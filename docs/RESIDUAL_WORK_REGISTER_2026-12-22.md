@@ -176,3 +176,13 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 - Windows children are created suspended; Guardian verifies exactly one initial thread, assigns the process to the kill-on-close Job, and resumes that thread only after successful assignment. This closes the spawn-to-assignment execution race. Any unexpected thread count or resume failure fails closed.
 - POSIX continues to use a new session/process group and TERM-to-KILL escalation.
 - Windows regression tests verify the child cannot execute before Job assignment, starts only after the primary thread is resumed, and that abrupt Guardian termination closes the Job Object and terminates child plus grandchild. These tests await Windows CI acceptance.
+
+
+## Provider parity batch A (implementation added; CI pending)
+
+- Claude Agent SDK options explicitly isolate settings by default (setting_sources=[] and strict_mcp_config=True) and expose SDK tool grants/exclusions and external MCP server definitions through the official SDK options object. SDK allowed_tools are not treated as a strict allowlist; disallowed_tools is the explicit block list. HookMatcher callbacks remain available to in-process adapter users; arbitrary Python callbacks are not serialized through portable JSON worker configuration.
+- Claude tool permission prompts are bridged to the durable ApprovalBroker using the SDK public can_use_tool callback and public PermissionResultAllow / PermissionResultDeny result types. Missing broker, timeout, and denial all fail closed. Permission requests include tool name, redacted input, and permission suggestions.
+- Portable runtime configuration allows non-secret Claude SDK/MCP metadata, rejects credential-like keys and MCP server environment blocks, and validates tool lists and approval timeouts. MCP server secrets must remain host-managed rather than being persisted on the USB.
+- Antigravity ACP advertises workspace filesystem read/write client capabilities and handles fs/read_text_file / fs/write_text_file requests only beneath the configured workspace. Reads and writes are UTF-8 and bounded to 2 MiB; writes use a same-directory temporary file, fsync, and atomic replacement. Invalid paths, symlink escapes, oversized payloads, and I/O errors fail closed.
+- ACP terminal lifecycle methods remain explicitly unimplemented in this batch; they must not be advertised as available until a dedicated process-isolation and workspace policy design is completed.
+- Acceptance: fake SDK/ACP tests cover approval allow/deny, SDK option forwarding, filesystem read/write, line slicing, path escape rejection, and payload bounds. Full live Claude SDK and Antigravity ACP verification remains an integration gate.

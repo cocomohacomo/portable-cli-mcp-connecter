@@ -6,8 +6,12 @@ timeouts and process cleanup; provider semantics stay in AntigravityACPAdapter.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import shutil
+import tempfile
+from pathlib import Path
 from typing import Any, Mapping, Awaitable, Callable
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
@@ -23,11 +27,13 @@ class ACPProtocolError(AdapterError):
 class ACPStdioClient:
     def __init__(self, command: str = "agy", *, args: tuple[str, ...] = ("acp",),
                  request_timeout: float = 30.0,
-                 request_handler: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None) -> None:
+                 request_handler: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+                 filesystem: bool = False) -> None:
         self.command = command
         self.args = args
         self.request_timeout = request_timeout
         self.request_handler = request_handler
+        self.filesystem = filesystem
         self._server_request_tasks: set[asyncio.Task] = set()
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
@@ -53,7 +59,9 @@ class ACPStdioClient:
             response = await self.request("initialize", {
                 "protocolVersion": 1,
                 "clientInfo": {"name": "portable-cli-mcp-connecter", "version": "0.1.0"},
-                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
+                "clientCapabilities": {"fs": {
+                    "readTextFile": self.filesystem, "writeTextFile": self.filesystem,
+                }},
             })
             self.server_info = dict(response.get("agentInfo") or {})
             self.agent_capabilities = dict(response.get("agentCapabilities") or {})
@@ -137,6 +145,15 @@ class ACPStdioClient:
                 result = await self.request_handler(str(message.get("method", "")),
                                                     dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
+        except ACPProtocolError as exc:
+            try:
+                await self._write({
+                    "jsonrpc": "2.0", "id": request_id,
+                    "error": {"code": exc.code if isinstance(exc.code, int) else -32001,
+                              "message": "ACP client request denied"},
+                })
+            except BaseException:
+                pass
         except BaseException:
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id,
@@ -185,11 +202,13 @@ class AntigravityACPAdapter:
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
                  approval_broker: Any | None = None, approval_timeout: float = 120.0) -> None:
-        self.command, self.args, self.workspace = command, args, workspace
+        self.command, self.args = command, args
+        self.workspace = str(Path(workspace).expanduser().resolve())
         self.request_timeout = request_timeout
         self.approval_broker, self.approval_timeout = approval_broker, approval_timeout
         self.client: ACPStdioClient | None = None
         self._sessions: set[str] = set()
+        self._session_roots: dict[str, Path] = {}
         self._active_sessions: dict[str, str] = {}
         self._event_seq = 0
         self._session_queues: dict[str, asyncio.Queue] = {}
@@ -211,7 +230,11 @@ class AntigravityACPAdapter:
             ("session.fork", "Fork session"), ("session.delete", "Delete session"),
             ("session.set_title", "Rename session"), ("session.cancel", "Cancel turn"),
             ("session.set_mode", "Set execution mode"), ("session.set_model", "Set model"),
-            ("permission.request", "Native permission requests"), ("files.diff", "File diffs"),
+            ("permission.request", "Native permission requests"),
+            ("files.read", "Read workspace files"), ("files.write", "Write workspace files"),
+            ("files.diff", "File diffs"), ("terminal.create", "Create terminal sessions"),
+            ("terminal.output", "Read terminal output"), ("terminal.wait", "Wait for terminal exit"),
+            ("terminal.kill", "Terminate terminal sessions"),
             ("elicitation", "Interactive questions"), ("hooks", "Lifecycle hooks"),
         ))
         return ProviderCapabilities(self.provider_id, self._version, self.adapter_version,
@@ -219,7 +242,7 @@ class AntigravityACPAdapter:
 
     async def start(self) -> None:
         self.client = ACPStdioClient(self.command, args=self.args, request_timeout=self.request_timeout,
-                                     request_handler=self._handle_server_request)
+                                     request_handler=self._handle_server_request, filesystem=True)
         info = await self.client.start()
         self._started = True
         self._dispatcher_task = asyncio.create_task(self._dispatch_notifications(), name="agy-acp-dispatch")
@@ -233,7 +256,109 @@ class AntigravityACPAdapter:
             return False
         return capability in session_caps and session_caps[capability] is not False
 
+    def _workspace_root(self, raw_path: Any) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("ACP workspace path must be a non-empty absolute path")
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            raise ACPProtocolError("ACP paths must be absolute")
+        root = Path(self.workspace).expanduser().resolve()
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ACPProtocolError("ACP workspace escapes the configured root") from exc
+        if not resolved.is_dir():
+            raise ACPProtocolError("ACP workspace directory does not exist")
+        return resolved
+
+    def _workspace_path(self, raw_path: Any, session_id: str) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("ACP file path must be a non-empty absolute path")
+        if session_id not in self._sessions:
+            raise ACPProtocolError("ACP filesystem request references an unknown session")
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            raise ACPProtocolError("ACP paths must be absolute")
+        root = self._session_roots.get(session_id, Path(self.workspace).expanduser().resolve())
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ACPProtocolError("ACP file path escapes the session workspace") from exc
+        return resolved
+
+    async def _handle_filesystem_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            raise ACPProtocolError("ACP filesystem request requires a sessionId")
+        path = self._workspace_path(params.get("path"), session_id)
+        if method == "fs/read_text_file":
+            if not path.is_file():
+                raise ACPProtocolError("Requested workspace file does not exist")
+            def read_bounded() -> str:
+                with path.open("rb") as stream:
+                    raw = stream.read(2 * 1024 * 1024 + 1)
+                if len(raw) > 2 * 1024 * 1024:
+                    raise ACPProtocolError("Requested workspace file exceeds the 2 MiB limit")
+                return raw.decode("utf-8")
+            content = await asyncio.to_thread(read_bounded)
+            line = params.get("line")
+            limit = params.get("limit")
+            if line is not None or limit is not None:
+                if line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 1):
+                    raise ValueError("line must be a positive integer")
+                if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+                    raise ValueError("limit must be a positive integer")
+                lines = content.splitlines(keepends=True)
+                start = (line - 1) if line is not None else 0
+                content = "".join(lines[start:start + limit if limit is not None else None])
+            return {"content": content}
+        if method == "fs/write_text_file":
+            content = params.get("content")
+            if not isinstance(content, str):
+                raise ValueError("content must be a string")
+            encoded = content.encode("utf-8")
+            if len(encoded) > 2 * 1024 * 1024:
+                raise ACPProtocolError("Workspace write exceeds the 2 MiB limit")
+            if self.approval_broker is None:
+                raise ACPProtocolError("Workspace writes require an explicit approval bridge", code=-32001)
+            try:
+                decision = await self.approval_broker.request(
+                    "antigravity", str(params.get("sessionId") or "workspace"),
+                    {"method": method, "path": str(path),
+                     "content_sha256": hashlib.sha256(encoded).hexdigest(),
+                     "content_bytes": len(encoded)},
+                    timeout=self.approval_timeout,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise ACPProtocolError("Workspace write approval expired", code=-32001) from exc
+            if decision.get("allow") is not True:
+                raise ACPProtocolError("Workspace write was denied", code=-32001)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path = self._workspace_path(str(path))
+            fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                raise
+            return {}
+        raise ACPProtocolError("Unsupported ACP filesystem request")
+
     async def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in {"fs/read_text_file", "fs/write_text_file"}:
+            try:
+                return await self._handle_filesystem_request(method, params)
+            except (ValueError, OSError, UnicodeError, ACPProtocolError) as exc:
+                raise ACPProtocolError("workspace filesystem request denied", code=-32001) from exc
         if self.approval_broker is None:
             return {"outcome": "cancelled"}
         decision = await self.approval_broker.request(
@@ -276,12 +401,13 @@ class AntigravityACPAdapter:
             if not isinstance(workspace_uri, str):
                 raise ValueError("cwd must be a string")
             from pathlib import Path
-            cwd = str(Path(workspace_uri).expanduser().resolve())
+            cwd = str(self._workspace_root(workspace_uri))
             result = await client.request("session/new", {"cwd": cwd, "mcpServers": []})
             session_id = result.get("sessionId")
             if not isinstance(session_id, str):
                 raise ACPProtocolError("session/new returned no sessionId")
             self._sessions.add(session_id)
+            self._session_roots[session_id] = Path(cwd)
             return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation == "session.list":
             if not self._supports_session("list"):
@@ -299,6 +425,7 @@ class AntigravityACPAdapter:
                 "mcpServers": [],
             })
             self._sessions.add(str(session_id))
+            self._session_roots[str(session_id)] = Path(self.workspace).expanduser().resolve()
             return AdapterResult(request.request_id, "completed", result, str(session_id))
         if request.operation == "session.fork":
             if not self._supports_session("fork"):
@@ -307,9 +434,10 @@ class AntigravityACPAdapter:
             if not isinstance(session_id, str) or not session_id:
                 raise ValueError("session_id is required")
             from pathlib import Path
+            session_root = self._session_roots.get(session_id, Path(self.workspace).expanduser().resolve())
             fork_params = {
                 "sessionId": session_id,
-                "cwd": str(Path(self.workspace).expanduser().resolve()),
+                "cwd": str(session_root),
                 "mcpServers": [],
             }
             cursor_id = request.payload.get("cursor_id")
@@ -321,6 +449,9 @@ class AntigravityACPAdapter:
             new_id = result.get("sessionId")
             if new_id:
                 self._sessions.add(str(new_id))
+                self._session_roots[str(new_id)] = self._session_roots.get(
+                    session_id, Path(self.workspace).expanduser().resolve()
+                )
             return AdapterResult(request.request_id, "completed", result, str(new_id) if new_id else None)
         if request.operation == "session.resume":
             if not self._supports_session("resume"):
@@ -331,10 +462,11 @@ class AntigravityACPAdapter:
             from pathlib import Path
             result = await client.request("session/resume", {
                 "sessionId": session_id,
-                "cwd": str(Path(self.workspace).expanduser().resolve()),
+                "cwd": str(self._session_roots.get(session_id, Path(self.workspace).expanduser().resolve())),
                 "mcpServers": [],
             })
             self._sessions.add(session_id)
+            self._session_roots.setdefault(session_id, Path(self.workspace).expanduser().resolve())
             return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation == "session.delete":
             if not self._supports_session("delete"):
@@ -349,6 +481,7 @@ class AntigravityACPAdapter:
                     raise
                 result = {}
             self._sessions.discard(session_id)
+            self._session_roots.pop(session_id, None)
             return AdapterResult(request.request_id, "completed", {"deleted": True, **result}, session_id)
         if request.operation == "session.set_title":
             if not self._supports_session("title"):
@@ -371,6 +504,7 @@ class AntigravityACPAdapter:
                 raise ValueError("session_id is required")
             result = await client.request("session/close", {"sessionId": session_id})
             self._sessions.discard(session_id)
+            self._session_roots.pop(session_id, None)
             return AdapterResult(request.request_id, "completed", result, session_id)
         if request.operation in {"session.set_mode", "session.set_model"}:
             session_id = request.session_id or request.payload.get("session_id")
@@ -453,3 +587,5 @@ class AntigravityACPAdapter:
             self.client = None
         self._session_queues.clear()
         self._active_sessions.clear()
+        self._sessions.clear()
+        self._session_roots.clear()

@@ -22,6 +22,18 @@ class ConfigTests(unittest.TestCase):
             RuntimeConfig.from_mapping({"workers": {"claude": {"ipc_secret": "must-not-be-configured"}}})
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"hooks": {"api_key": "nope"}}}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {
+                "mcp_servers": {"private": {"command": "server", "env": {"TOKEN": "secret"}}}
+            }}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"approval_timeout": 0}}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"allowed_tools": "Read"}}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"permission_mode": "bypassPermissions"}}}})
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({"workers": {"claude": {"options": {"hooks": {"PreToolUse": []}}}})
 
     def test_initialize_and_load_default_config(self):
         with tempfile.TemporaryDirectory() as tmp:

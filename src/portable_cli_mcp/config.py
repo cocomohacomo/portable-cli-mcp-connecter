@@ -68,7 +68,9 @@ class RuntimeConfig:
             if not isinstance(options, dict):
                 raise ConfigError(f"worker {provider!r} options must be an object")
             allowed_options = {
-                "claude": {"cwd", "permission_mode", "model", "max_turns", "hooks"},
+                "claude": {"cwd", "permission_mode", "model", "max_turns", "hooks",
+                           "allowed_tools", "disallowed_tools", "mcp_servers",
+                           "setting_sources", "strict_mcp_config", "approval_timeout"},
                 "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
             }[provider]
             unknown_options = set(options) - allowed_options
@@ -90,6 +92,36 @@ class RuntimeConfig:
                     for item in value:
                         reject_secret_fields(item)
             reject_secret_fields(options)
+            if provider == "claude":
+                for key in ("allowed_tools", "disallowed_tools", "setting_sources"):
+                    if key in options and (not isinstance(options[key], list) or
+                                           not all(isinstance(item, str) and item for item in options[key])):
+                        raise ConfigError(f"Claude {key} must be an array of non-empty strings")
+                if "hooks" in options and options["hooks"] not in ({}, None):
+                    raise ConfigError("Claude SDK hooks are Python callbacks and cannot be serialized in portable JSON config")
+                if "mcp_servers" in options:
+                    servers = options["mcp_servers"]
+                    if not isinstance(servers, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
+                                                            for k, v in servers.items()):
+                        raise ConfigError("Claude mcp_servers must be an object of server definitions")
+                    if any("env" in spec for spec in servers.values()):
+                        raise ConfigError("Claude MCP server env must be supplied by the host, not stored in USB config")
+                if "strict_mcp_config" in options and not isinstance(options["strict_mcp_config"], bool):
+                    raise ConfigError("Claude strict_mcp_config must be a boolean")
+                if "permission_mode" in options and options["permission_mode"] not in {
+                    "default", "plan", "dontAsk", "auto",
+                }:
+                    raise ConfigError("Claude permission_mode is unsupported or unsafe")
+                if "setting_sources" in options and any(
+                    source not in {"user", "project", "local"} for source in options["setting_sources"]
+                ):
+                    raise ConfigError("Claude setting_sources may contain only user, project, or local")
+                if "approval_timeout" in options and (
+                    isinstance(options["approval_timeout"], bool) or
+                    not isinstance(options["approval_timeout"], (int, float)) or
+                    not 1 <= options["approval_timeout"] <= 3600
+                ):
+                    raise ConfigError("Claude approval_timeout must be between 1 and 3600 seconds")
         for name, argv in self.adapters.items():
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("adapter names must be non-empty strings")
