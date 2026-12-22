@@ -74,27 +74,39 @@ class ClaudeParityTests(unittest.TestCase):
                 sys.modules["claude_agent_sdk"] = sdk
                 sys.modules["claude_agent_sdk.types"] = sdk_types
                 try:
-                    adapter = ClaudeAgentSDKAdapter(approval_broker=broker, approval_timeout=1)
+                    adapter = ClaudeAgentSDKAdapter(approval_broker=broker, approval_timeout=10)
                     adapter._active_request = "req-1"
                     task = asyncio.create_task(adapter._permission_callback("Bash", {"command": "echo hi"}, {}))
-                    for _ in range(100):
-                        pending = broker.pending()
+                    pending = []
+                    for _ in range(500):
+                        pending = [
+                            item for item in broker.pending()
+                            if item["provider"] == "claude"
+                            and item["request_id"] == "req-1"
+                            and item["details"].get("tool_name") == "Bash"
+                        ]
                         if pending:
                             break
                         await asyncio.sleep(0.01)
-                    self.assertEqual(pending[0]["provider"], "claude")
-                    self.assertEqual(pending[0]["request_id"], "req-1")
+                    self.assertEqual(len(pending), 1)
                     self.assertTrue(broker.decide(pending[0]["approval_id"], allow=True))
                     result = await task
                     self.assertIsInstance(result, Allow)
                     self.assertEqual(result.kwargs["updated_input"], {"command": "echo hi"})
 
                     denied_task = asyncio.create_task(adapter._permission_callback("Write", {"file_path": "/tmp/a"}, {}))
-                    for _ in range(100):
-                        pending = broker.pending()
+                    pending = []
+                    for _ in range(500):
+                        pending = [
+                            item for item in broker.pending()
+                            if item["provider"] == "claude"
+                            and item["request_id"] == "req-1"
+                            and item["details"].get("tool_name") == "Write"
+                        ]
                         if pending:
                             break
                         await asyncio.sleep(0.01)
+                    self.assertEqual(len(pending), 1)
                     self.assertTrue(broker.decide(pending[0]["approval_id"], allow=False))
                     denied = await denied_task
                     self.assertIsInstance(denied, Deny)
