@@ -102,6 +102,21 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
         ))
         await host.close()
 
+    async def test_stream_without_explicit_completion_does_not_record_success(self):
+        class IncompleteAdapter(FakeAdapter):
+            async def stream(self, request):
+                yield AdapterEvent("e1", 0, "started")
+                yield AdapterEvent("e2", 1, "failed")
+
+        host = AdapterHost()
+        await host.start_adapter(IncompleteAdapter())
+        _ = [event async for event in host.stream(
+            "fake", AdapterRequest("r-stream-incomplete", "session.send")
+        )]
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertFalse(any("behavioral-verification:stream:" in item for item in capability.evidence))
+        await host.close()
+
     async def test_stream_enforces_monotonic_sequence(self):
         host = AdapterHost()
         await host.start_adapter(FakeAdapter())
