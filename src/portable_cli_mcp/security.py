@@ -56,11 +56,84 @@ class HostCredentialBroker:
             raise ValueError("credential_id must be 1-64 safe identifier characters")
         return f"{provider}/{credential_id}"
 
-    def set(self, provider: str, credential_id: str, secret: str) -> None:
-        account = self._account(provider, credential_id)
-        if not isinstance(secret, str) or not secret or len(secret) > 16_384 or "\x00" in secret:
+    @staticmethod
+    def _validate_secret(secret: str) -> None:
+        if not isinstance(secret, str) or not secret or "\x00" in secret:
             raise ValueError("credential must be a non-empty bounded string")
-        self._keyring().set_password(self.SERVICE, account, secret)
+        try:
+            encoded = secret.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("credential must be valid UTF-8 text") from exc
+        if len(encoded) > 16_384:
+            raise ValueError("credential must be a non-empty bounded string")
+
+    @staticmethod
+    def _same_secret(left: str | None, right: str) -> bool:
+        return (
+            isinstance(left, str)
+            and secrets.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+        )
+
+    def set(self, provider: str, credential_id: str, secret: str) -> None:
+        """Store a credential and verify the OS keyring accepted the exact value."""
+        account = self._account(provider, credential_id)
+        self._validate_secret(secret)
+        keyring = self._keyring()
+        previous = keyring.get_password(self.SERVICE, account)
+        try:
+            keyring.set_password(self.SERVICE, account, secret)
+            stored = keyring.get_password(self.SERVICE, account)
+            if not self._same_secret(stored, secret):
+                raise SecurityError("host credential store did not verify the stored value")
+        except Exception as exc:
+            try:
+                if previous is None:
+                    try:
+                        keyring.delete_password(self.SERVICE, account)
+                    except Exception:
+                        pass
+                    if keyring.get_password(self.SERVICE, account) is not None:
+                        raise SecurityError("new credential could not be removed during rollback")
+                else:
+                    keyring.set_password(self.SERVICE, account, previous)
+                    if not self._same_secret(keyring.get_password(self.SERVICE, account), previous):
+                        raise SecurityError("previous credential could not be restored")
+            except Exception as rollback_error:
+                raise SecurityError("credential write failed and rollback could not be verified") from rollback_error
+            if isinstance(exc, SecurityError):
+                raise
+            raise SecurityError("credential write failed; previous value was restored") from exc
+
+    def rotate(
+        self, provider: str, credential_id: str, new_secret: str,
+        *, expected_previous: str | None = None,
+    ) -> bool:
+        """Replace an existing credential with an expected-current guard and verified rollback."""
+        account = self._account(provider, credential_id)
+        self._validate_secret(new_secret)
+        if expected_previous is not None:
+            self._validate_secret(expected_previous)
+        keyring = self._keyring()
+        previous = keyring.get_password(self.SERVICE, account)
+        if previous is None:
+            raise SecurityError("credential does not exist; use credential-set first")
+        if expected_previous is not None and not self._same_secret(previous, expected_previous):
+            raise SecurityError("credential changed since it was last read")
+        if self._same_secret(previous, new_secret):
+            return False
+        try:
+            keyring.set_password(self.SERVICE, account, new_secret)
+            if not self._same_secret(keyring.get_password(self.SERVICE, account), new_secret):
+                raise SecurityError("host credential store did not verify the rotated value")
+        except Exception as exc:
+            try:
+                keyring.set_password(self.SERVICE, account, previous)
+                if not self._same_secret(keyring.get_password(self.SERVICE, account), previous):
+                    raise SecurityError("previous credential could not be restored")
+            except Exception as rollback_error:
+                raise SecurityError("credential rotation failed and rollback could not be verified") from rollback_error
+            raise SecurityError("credential rotation failed; previous value was restored") from exc
+        return True
 
     def get(self, provider: str, credential_id: str) -> str | None:
         account = self._account(provider, credential_id)
@@ -75,6 +148,8 @@ class HostCredentialBroker:
         if keyring.get_password(self.SERVICE, account) is None:
             return False
         keyring.delete_password(self.SERVICE, account)
+        if keyring.get_password(self.SERVICE, account) is not None:
+            raise SecurityError("host credential store did not verify credential deletion")
         return True
 
 
