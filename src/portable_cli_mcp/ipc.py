@@ -145,25 +145,42 @@ class AuthenticatedIPCServer:
                 self._client_tasks.discard(current_task)
 
     async def close(self) -> None:
-        if self.server is not None:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        # Server.wait_closed() may wait for accepted client callbacks to finish.
+        # Stop accepting first, but do not await it until those callbacks have
+        # been cancelled and drained, otherwise shutdown deadlocks on handlers
+        # that are intentionally blocked waiting for cancellation.
+        server = self.server
+        self.server = None
+        if server is not None:
+            server.close()
+
         writers = tuple(self._writers)
         for writer in writers:
             writer.close()
+
         current_task = asyncio.current_task()
         client_tasks = tuple(
-            task for task in self._client_tasks if task is not current_task and not task.done()
+            task for task in self._client_tasks
+            if task is not current_task and not task.done()
         )
         for task in client_tasks:
             task.cancel()
+
         if client_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*client_tasks, return_exceptions=True), timeout=5.0
-            )
+            done, pending = await asyncio.wait(client_tasks, timeout=5.0)
+            if pending:
+                # A misbehaving callback must not make shutdown unbounded.
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if server is not None:
+            await asyncio.wait_for(server.wait_closed(), timeout=5.0)
         if writers:
-            await asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True)
+            await asyncio.wait_for(
+                asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True),
+                timeout=5.0,
+            )
         self._writers.clear()
         self._client_tasks.clear()
 

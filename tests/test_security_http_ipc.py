@@ -66,7 +66,7 @@ class IPCServerTests(unittest.IsolatedAsyncioTestCase):
         client = AuthenticatedIPCClient("127.0.0.1", port, "z" * 48, timeout=5)
         request = asyncio.create_task(client.call("blocked", {}))
         await asyncio.wait_for(started.wait(), 2)
-        await server.close()
+        await asyncio.wait_for(server.close(), timeout=2)
         self.assertTrue(cancelled.is_set())
         with self.assertRaises((IPCError, ConnectionError, OSError)):
             await asyncio.wait_for(request, 2)
