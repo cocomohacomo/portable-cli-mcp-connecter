@@ -169,6 +169,16 @@ class ClaudeParityTests(unittest.TestCase):
             })
         with self.assertRaises(ValueError):
             ClaudeAgentSDKAdapter(hooks={"PreToolUse": [{"matcher": "Bash"}]})
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={"docs": {
+                "type": "http", "url": "https://example.invalid/mcp",
+                "auth_ref": "bad ref",
+            }})
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={"docs": {
+                "type": "http", "url": "https://example.invalid/mcp",
+                "auth_ref": "docs-token", "auth_header": "Bad Header",
+            }})
 
 
 if __name__ == "__main__":
