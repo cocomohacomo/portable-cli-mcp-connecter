@@ -17,7 +17,14 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
    dir portable-runtime\config\runtime.json
    ```
 
-   PR 18をマージした後は、`-b claude/project-thread-fvtfr6` を省きます。`pip install` に `-e` は付けません。付けるとドライブ文字が記録され、文字が変わったときに起動できなくなります。コードを更新したら `pip install` をやり直します。
+   PR 18をマージした後は、`-b claude/project-thread-fvtfr6` を省きます。`pip install` に `-e` は付けません。付けるとドライブ文字が記録され、文字が変わったときに起動できなくなります。
+
+   コードを更新するときは次を実行します。exFATなどのUSBでは普通の `git pull` が `dubious ownership` で止まるため、`-c safe.directory` を付けます。
+
+   ```powershell
+   git -c safe.directory=F:/pcmc pull
+   py -m pip install ".[claude]"
+   ```
 
 2. **ngrokとCLIの準備**: [ngrok](https://dashboard.ngrok.com/)の無料アカウントを作り、Windows版の `ngrok.exe` を `portable-runtime\bin` に置きます。ダッシュボードで固定ドメイン（Domains）と認証トークン（Your Authtoken）を確認し、トークンをこのPCに登録します。トークンはUSBではなく、PCの `%LocalAppData%\ngrok\ngrok.yml` に保存されます。
 
