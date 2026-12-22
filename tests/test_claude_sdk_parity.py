@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from portable_cli_mcp.adapter import AdapterError, AdapterRequest
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
-from portable_cli_mcp.security import ApprovalBroker
+from portable_cli_mcp.security import ApprovalBroker, HostCredentialBroker, SecurityError
 
 
 class FakeClient:
@@ -123,6 +123,24 @@ class ClaudeParityTests(unittest.TestCase):
         self.assertIs(options["strict_mcp_config"], True)
         configured = ClaudeAgentSDKAdapter(setting_sources=["project"])
         self.assertEqual(configured._options_kwargs()["setting_sources"], ["project"])
+
+    def test_host_credential_broker_rejects_lookalike_keyring_backend_modules(self):
+        class LookalikeBackend:
+            __module__ = "keyring.backends.WindowsEvil"
+            priority = 1
+
+        fake_keyring = types.ModuleType("keyring")
+        fake_keyring.get_keyring = lambda: LookalikeBackend()
+        previous = sys.modules.get("keyring")
+        sys.modules["keyring"] = fake_keyring
+        try:
+            with self.assertRaises(SecurityError):
+                HostCredentialBroker._keyring()
+        finally:
+            if previous is None:
+                sys.modules.pop("keyring", None)
+            else:
+                sys.modules["keyring"] = previous
 
     def test_remote_mcp_credential_reference_resolves_only_at_runtime(self):
         class Credentials:
