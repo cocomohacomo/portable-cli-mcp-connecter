@@ -109,7 +109,9 @@ def main(argv: list[str] | None = None) -> int:
                 confirmation = _prompt_secret("Confirm new MCP credential: ")
                 if secret != confirmation:
                     raise ValueError("credential confirmation did not match")
-                rotated = credentials.rotate("mcp", credential_id, secret)
+                rotated = credentials.rotate(
+                    "mcp", credential_id, secret, expected_previous=previous
+                )
                 print(json.dumps({"rotated": rotated, "provider": "mcp", "credential_id": credential_id}))
                 return 0
             if args.command == "credential-status":
