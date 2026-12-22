@@ -60,6 +60,11 @@ class RuntimeConfig:
             raise ConfigError("adapters must be an object")
         if not isinstance(self.workers, dict):
             raise ConfigError("workers must be an object")
+        def finite_number(value: Any) -> bool:
+            try:
+                return math.isfinite(float(value))
+            except (OverflowError, TypeError, ValueError):
+                return False
         for provider, spec in self.workers.items():
             if provider not in {"claude", "antigravity"}:
                 raise ConfigError(f"unsupported worker provider: {provider}")
@@ -122,15 +127,15 @@ class RuntimeConfig:
                 if "approval_timeout" in options and (
                     isinstance(options["approval_timeout"], bool) or
                     not isinstance(options["approval_timeout"], (int, float)) or
-                    not math.isfinite(float(options["approval_timeout"])) or
-                    not 1 <= options["approval_timeout"] <= 3600
+                    not 1 <= options["approval_timeout"] <= 3600 or
+                    not finite_number(options["approval_timeout"])
                 ):
                     raise ConfigError("Claude approval_timeout must be between 1 and 3600 seconds")
                 if "max_budget_usd" in options and (
                     isinstance(options["max_budget_usd"], bool) or
                     not isinstance(options["max_budget_usd"], (int, float)) or
-                    not math.isfinite(float(options["max_budget_usd"])) or
-                    options["max_budget_usd"] <= 0
+                    options["max_budget_usd"] <= 0 or
+                    not finite_number(options["max_budget_usd"])
                 ):
                     raise ConfigError("Claude max_budget_usd must be finite and positive")
             else:
@@ -150,8 +155,8 @@ class RuntimeConfig:
                     if key in options and (
                         isinstance(options[key], bool) or
                         not isinstance(options[key], (int, float)) or
-                        not math.isfinite(float(options[key])) or
-                        not minimum <= options[key] <= maximum
+                        not minimum <= options[key] <= maximum or
+                        not finite_number(options[key])
                     ):
                         raise ConfigError(f"Antigravity {key} is outside the supported range")
         for name, argv in self.adapters.items():
