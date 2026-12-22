@@ -69,7 +69,7 @@ class IPCServerTests(unittest.IsolatedAsyncioTestCase):
         await server.close()
         self.assertTrue(cancelled.is_set())
         with self.assertRaises((IPCError, ConnectionError, OSError)):
-            await request
+            await asyncio.wait_for(request, 2)
 
     async def test_authenticated_loopback_rpc(self):
         server = AuthenticatedIPCServer({"echo": lambda p: asyncio.sleep(0, result=p)},
