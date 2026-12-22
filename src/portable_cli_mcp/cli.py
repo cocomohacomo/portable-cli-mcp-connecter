@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import asyncio
 import json
 import sqlite3
@@ -32,6 +33,15 @@ def build_parser() -> argparse.ArgumentParser:
     issue.add_argument("--ttl", type=int, help="Lifetime in seconds (60..31536000)")
     revoke = commands.add_parser("token-revoke", help="Revoke a token by token ID")
     revoke.add_argument("token_id")
+    credential_set = commands.add_parser("credential-set", help="Store an MCP credential in the host OS secure store (prompted, never passed as an argument)")
+    credential_set.add_argument("credential_id")
+    credential_rotate = commands.add_parser("credential-rotate", help="Rotate an existing MCP credential in the host OS secure store")
+    credential_rotate.add_argument("credential_id")
+    credential_status = commands.add_parser("credential-status", help="Show whether a host-stored MCP credential reference exists")
+    credential_status.add_argument("credential_id")
+    credential_delete = commands.add_parser("credential-delete", help="Delete a host-stored MCP credential")
+    credential_delete.add_argument("credential_id")
+    credential_delete.add_argument("--yes", action="store_true", help="Skip the interactive deletion confirmation")
     commands.add_parser("approval-list", help="List pending human approval requests")
     decide = commands.add_parser("approval-decide", help="Approve or deny a pending request")
     decide.add_argument("approval_id")
@@ -71,6 +81,42 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "supervise":
             asyncio.run(_supervise(runtime))
             return 0
+        if args.command.startswith("credential-"):
+            from .security import HostCredentialBroker
+            credentials = HostCredentialBroker()
+            credential_id = args.credential_id
+            if args.command == "credential-set":
+                if credentials.exists("mcp", credential_id):
+                    raise ValueError("credential already exists; use credential-rotate")
+                secret = getpass.getpass("New MCP credential: ")
+                confirmation = getpass.getpass("Confirm MCP credential: ")
+                if secret != confirmation:
+                    raise ValueError("credential confirmation did not match")
+                credentials.set("mcp", credential_id, secret)
+                print(json.dumps({"stored": True, "provider": "mcp", "credential_id": credential_id}))
+                return 0
+            if args.command == "credential-rotate":
+                if not credentials.exists("mcp", credential_id):
+                    raise ValueError("credential does not exist; use credential-set")
+                secret = getpass.getpass("New MCP credential: ")
+                confirmation = getpass.getpass("Confirm new MCP credential: ")
+                if secret != confirmation:
+                    raise ValueError("credential confirmation did not match")
+                rotated = credentials.rotate("mcp", credential_id, secret)
+                print(json.dumps({"rotated": rotated, "provider": "mcp", "credential_id": credential_id}))
+                return 0
+            if args.command == "credential-status":
+                print(json.dumps({"provider": "mcp", "credential_id": credential_id,
+                                  "exists": credentials.exists("mcp", credential_id)}))
+                return 0
+            if args.command == "credential-delete":
+                if not args.yes:
+                    answer = input(f"Delete host-stored MCP credential {credential_id!r}? [y/N] ")
+                    if answer.strip().lower() not in {"y", "yes"}:
+                        print(json.dumps({"deleted": False, "cancelled": True}))
+                        return 1
+                print(json.dumps({"deleted": credentials.delete("mcp", credential_id)}))
+                return 0
         if args.command == "token-issue":
             token, token_id = runtime.token_broker.issue(args.scope, ttl_seconds=args.ttl)
             print(json.dumps({"token": token, "token_id": token_id,
