@@ -10,7 +10,7 @@ from unittest import mock
 
 from test_verification import FAKE_AGY
 
-from portable_cli_mcp import cli, gui, takeover
+from portable_cli_mcp import cli, gui, takeover, tunnel
 from portable_cli_mcp.config import initialize_layout
 from portable_cli_mcp.instance_lock import InstanceLock
 from portable_cli_mcp.oauth import OAuthStore
@@ -169,6 +169,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(app.url.get(), "https://example.ngrok-free.dev/mcp")
             self.assertEqual(window.clipboard_get(), app.url.get())
             (root / "config/runtime.json").write_text("{}", encoding="utf-8")
+            self.check_token(app, root)
             app.stop_button.invoke()
             until("停止中")
             self.assertEqual(states(), ("normal", "disabled"))
@@ -190,6 +191,29 @@ class WindowTests(unittest.TestCase):
             app.close()
             window.mainloop()  # returns once the server has stopped and the window is gone
             self.assertFalse(app.server.running)
+
+    def check_token(self, app, root):
+        config = root / "ngrok.yml"
+        secret = "2abcDEF_0123456789-secret"
+        with mock.patch.object(tunnel, "default_ngrok_config", return_value=config):
+            app.token_button.invoke()
+            self.assertIn("登録されていません", app.log.get("1.0", "end"))
+            for text in (f'version: "3"\nagent:\n    authtoken: {secret}\n',
+                         f'# authtoken: old\nauthtoken: "{secret}" # mine\r\nversion: 2\r\n'):
+                config.write_text(text, encoding="utf-8")
+                self.assertNotIn(secret, app.token.get())
+                app.token_button.invoke()
+                self.assertEqual(app.token.get(), secret)
+                app.token_button.invoke()
+            app.token_copy_button.invoke()
+            self.assertEqual(app.window.clipboard_get(), secret)
+            with mock.patch.object(gui, "TOKEN_VISIBLE_SECONDS", 0):
+                app.token_button.invoke()
+            app.window.update()
+            self.assertNotIn(secret, app.token.get())
+            config.write_bytes(b"authtoken: " + secret.encode() + b"\xff")
+            app.token_button.invoke()
+            self.assertNotIn(secret, app.token.get() + app.log.get("1.0", "end"))
 
     def check_connection_code(self, app, root):
         with mock.patch.object(app.window, "after") as after:

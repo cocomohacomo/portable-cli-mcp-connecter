@@ -2,7 +2,8 @@
 
 The agent runs under the Guardian like every other child, so it never outlives
 this process. The ngrok authtoken stays in ngrok's own configuration file on
-the host; it is never read, copied to the USB drive or printed here.
+the host. Only the start/stop window reads it, when its owner asks to see it;
+it is never copied to the USB drive, logged or used here.
 """
 from __future__ import annotations
 
@@ -45,6 +46,16 @@ def default_ngrok_config() -> Path:
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "ngrok" / "ngrok.yml"
     base = os.environ.get("XDG_CONFIG_HOME")
     return (Path(base) if base else Path.home() / ".config") / "ngrok" / "ngrok.yml"
+
+
+def read_ngrok_authtoken() -> str | None:
+    """The token saved on this host, for showing it to its owner and nothing else."""
+    try:
+        text = default_ngrok_config().read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    found = re.search(r"""^[ \t]*authtoken[ \t]*:[ \t]*(["']?)([A-Za-z0-9_-]+)\1[ \t]*(?:#.*)?$""", text, re.MULTILINE)
+    return found.group(2) if found else None
 
 
 def _tls_context() -> ssl.SSLContext:

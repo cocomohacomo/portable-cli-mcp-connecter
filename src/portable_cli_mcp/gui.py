@@ -15,9 +15,12 @@ from pathlib import Path
 from .config import ConfigError, load_config, resolve_under_root
 from .oauth import OWNER_CODE_TTL, OAuthStore, normalize_public_url
 from .takeover import TakeoverError, is_running, stop_running_instance
+from .tunnel import read_ngrok_authtoken
 
 # Supervisor, tunnel and database shutdown normally finish well within this.
 STOP_TIMEOUT_SECONDS = 60.0
+# A token left on screen ends up in screenshots.
+TOKEN_VISIBLE_SECONDS = 60
 
 
 def console_python() -> str:
@@ -209,6 +212,16 @@ class App:
         self.code_field.grid(row=1, column=1, sticky="ew", padx=8)
         self.copy_button = ttk.Button(connect, text="コピー", command=self.copy_code)
         self.copy_button.grid(row=1, column=2)
+        ttk.Label(connect, text="ngrokのトークン").grid(row=2, column=0, sticky="w", padx=2)
+        self.token = tk.StringVar(window, "（非表示）")
+        ttk.Entry(connect, textvariable=self.token, state="readonly").grid(row=2, column=1, sticky="ew", padx=8)
+        token_buttons = ttk.Frame(connect)
+        token_buttons.grid(row=2, column=2, pady=(6, 0))
+        self.token_button = ttk.Button(token_buttons, text="表示", width=5, command=self.toggle_token)
+        self.token_copy_button = ttk.Button(token_buttons, text="コピー", width=6, command=self.copy_token)
+        for button in (self.token_button, self.token_copy_button):
+            button.pack(side="left")
+        self.token_timer: str | None = None
         self.log = scrolledtext.ScrolledText(frame, height=10, width=64, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
         window.protocol("WM_DELETE_WINDOW", self.close)
@@ -252,6 +265,36 @@ class App:
         if text:
             self.window.clipboard_clear()
             self.window.clipboard_append(text)
+
+    def read_token(self) -> str | None:
+        try:
+            token = read_ngrok_authtoken()
+        except (OSError, ValueError):  # Without details: they could quote the file.
+            self.write("ngrokの設定ファイルを読めませんでした。")
+            return None
+        if token is None:
+            self.write("このPCには、ngrokのトークンが登録されていません。")
+        return token
+
+    def toggle_token(self) -> None:
+        if self.token_timer is not None:
+            self.hide_token()
+        elif (token := self.read_token()) is not None:
+            self.token.set(token)
+            self.token_button.configure(text="隠す")
+            self.token_timer = self.window.after(TOKEN_VISIBLE_SECONDS * 1000, self.hide_token)
+
+    def hide_token(self) -> None:
+        if self.token_timer is not None:
+            self.window.after_cancel(self.token_timer)
+            self.token_timer = None
+        self.token.set("（非表示）")
+        self.token_button.configure(text="表示")
+
+    def copy_token(self) -> None:
+        if (token := self.read_token()) is not None:
+            self.copy(token)
+            self.write("ngrokのトークンをコピーしました。チャットなどには貼らないでください。")
 
     def hide_code(self) -> None:
         self.code.set("")
