@@ -10,11 +10,9 @@ on:
 permissions:
   contents: read
 
-# Serialize runs per PR/ref at workflow scope. Per-matrix concurrency groups can
-# cancel individual matrix cells when rapid pushes overlap, leaving a run partial.
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+# Do not serialize whole workflow runs by PR: a slow matrix cell must not keep
+# the newest commit in GitHub's pending concurrency slot. Matrix-level limits
+# below bound runner use while allowing the current commit to make progress.
 
 jobs:
   mcp-conformance:
@@ -100,8 +98,8 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # Leave one hosted-runner slot for the separate macOS matrix.
-      max-parallel: 1
+      # Keep Ubuntu/Windows throughput balanced with the three macOS cells.
+      max-parallel: 3
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
