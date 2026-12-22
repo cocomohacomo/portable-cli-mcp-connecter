@@ -70,6 +70,23 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 秘密情報は対話TTYの非表示プロンプトから入力し、確認入力を照合します。リダイレクトされた標準入力からの秘密入力は拒否します。秘密情報をコマンド引数・環境変数へ渡すオプションは設けていません。削除は既定で対話確認を要求し、`--yes` は自動化時に限って使用してください。別PCへの移行時はOSキーチェーンをコピーせず、対象PCで公式認証・資格情報登録をやり直します。バックアップには資格情報の秘密値を含めません。
 
+### Claude WebからのOAuth接続
+
+Claude Webのカスタムコネクターから接続する場合は、公開URLを指定して `serve` を起動します。指定しない限りOAuthは無効で、従来どおりローカル専用です。
+
+```bash
+# 1. トンネルの公開URLを指定して起動（待ち受けは127.0.0.1のまま）
+portable-cli-mcp --root ./portable-runtime serve --public-url https://your-host.example.com
+# 2. Claude Webのカスタムコネクターに https://your-host.example.com/mcp を登録し、接続を始める
+# 3. 同じPCで接続コードを発行し、開いた許可画面に入力する（10分間有効・1回限り）
+portable-cli-mcp --root ./portable-runtime oauth-code --scope claude:session.send
+# 接続の一覧と切断
+portable-cli-mcp --root ./portable-runtime oauth-list
+portable-cli-mcp --root ./portable-runtime oauth-revoke --all
+```
+
+許可される操作は `--scope` で指定した範囲だけです。`token-issue` のトークンは公開URLでは受け付けません。トンネルの起動は本ツールの対象外で、元の `Host` ヘッダーを保ったまま転送する必要があります。公開URLを変えた場合は接続をやり直してください。設計と制限は [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) を参照してください。
+
 ## ポータブルルート構成
 
 ```text
@@ -115,4 +132,4 @@ CIはUbuntu / WindowsとPython 3.11 / 3.12 / 3.13の組み合わせで実行し�
 
 ## Security and local MCP endpoint
 
-The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. Native provider stream selection is explicit and has a regression fix ensuring the stream branch is reachable only when the namespaced stream extension and progress token are both present. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` enables MCP progress notifications while preserving the normal invoke/result path. To explicitly select the provider's native stream path, also set the extension `_meta.portable-cli-mcp.stream: true`; persisted provider events and progress notifications are then forwarded to that session's GET stream. Token revocation and session deletion terminate open SSE streams. MCP `notifications/cancelled` requests are correlated to active tool calls and forwarded to the provider; unconfirmed cancellation is recorded as UNKNOWN. A raw HTTP disconnect is not treated as cancellation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only; tunnel lifecycle and remote exposure remain disabled.
+The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. Native provider stream selection is explicit and has a regression fix ensuring the stream branch is reachable only when the namespaced stream extension and progress token are both present. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` enables MCP progress notifications while preserving the normal invoke/result path. To explicitly select the provider's native stream path, also set the extension `_meta.portable-cli-mcp.stream: true`; persisted provider events and progress notifications are then forwarded to that session's GET stream. Token revocation and session deletion terminate open SSE streams. MCP `notifications/cancelled` requests are correlated to active tool calls and forwarded to the provider; unconfirmed cancellation is recorded as UNKNOWN. A raw HTTP disconnect is not treated as cancellation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only and does not start a tunnel; requests for a public host name are served only with `serve --public-url`, and only with OAuth access tokens.
