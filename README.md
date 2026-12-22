@@ -109,7 +109,15 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 45秒を超えた依頼は裏で続き、`run_id` を返します。`claude__run__result` / `antigravity__run__result` に渡すと答えを受け取れます。
 
-`session.send` は毎回新しい会話を始めます。確認済みなのはプロンプトの往復だけで、会話の継続、ツール実行の承認、キャンセルは未確認です。
+同じスコープで、次のツールも使えます。
+
+| ツール | 働き |
+|---|---|
+| `run__result` | 答えを待つ。実行中なら、これまでの作業と承認待ちの操作を返す |
+| `run__list` / `run__cancel` | 最近の実行の一覧 / 実行の中止 |
+| `approval__decide` | 承認待ちの操作を許可または拒否する。`runtime.json` の `"remote_approvals": false` で無効になり、承認はPCの `approval-decide` だけになる |
+
+`session.send` は、`session_id` を渡さなければ新しい会話を始めます。会話の継続は `verify claude` で `session.resume` を確認できた場合だけ公開します。
 
 ### Claude WebからのOAuth接続
 

@@ -123,6 +123,7 @@ class AdapterWorkerRPCServer:
             "adapter.describe": self._describe,
             "adapter.invoke": self._invoke,
             "adapter.cancel": self._cancel,
+            "adapter.progress": self._progress,
             "adapter.health": self._health,
             "adapter.stream.open": self._stream_open,
             "adapter.stream.next": self._stream_next,
@@ -198,6 +199,10 @@ class AdapterWorkerRPCServer:
 
     async def _cancel(self, params: dict[str, Any]) -> bool:
         return bool(await self.adapter.cancel(params["request_id"]))
+
+    async def _progress(self, params: dict[str, Any]) -> dict[str, Any]:
+        progress = getattr(self.adapter, "progress", None)
+        return {} if progress is None else await progress(params["request_id"])
 
     async def _health(self, _params: dict[str, Any]) -> dict[str, Any]:
         return asdict(await self.adapter.health())
@@ -374,6 +379,9 @@ class AdapterWorkerRPCProxy:
 
     async def cancel(self, request_id: str) -> bool:
         return bool(await self._call("adapter.cancel", {"request_id": request_id}))
+
+    async def progress(self, request_id: str) -> dict[str, Any]:
+        return dict(await self._call("adapter.progress", {"request_id": request_id}))
 
     async def health(self) -> AdapterHealth:
         return AdapterHealth(**await self._call("adapter.health"))

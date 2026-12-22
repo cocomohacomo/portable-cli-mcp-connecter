@@ -13,8 +13,11 @@ import hashlib
 import ipaddress
 import json
 import secrets
+import sqlite3
 import time
 from collections import OrderedDict, deque
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -296,6 +299,53 @@ async def _read_http_body(
     return await asyncio.wait_for(reader.readexactly(length), 10)
 
 
+class _SessionStore:
+    """Remembers MCP sessions across restarts.
+
+    Clients should start over when a session is gone, but some keep using the
+    old one, and then every call fails after a restart. Only digests are kept.
+    """
+
+    _LIFETIME_SECONDS = 30 * 86_400
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = path
+        with self._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS mcp_sessions(
+                session_digest TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                protocol_version TEXT NOT NULL, used_at REAL NOT NULL)""")
+            db.execute("DELETE FROM mcp_sessions WHERE used_at<?", (time.time() - self._LIFETIME_SECONDS,))
+
+    @contextmanager
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def _digest(session: str) -> str:
+        return hashlib.sha256(session.encode()).hexdigest()
+
+    def add(self, session: str, owner: str, version: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR REPLACE INTO mcp_sessions VALUES(?,?,?,?)",
+                       (self._digest(session), owner, version, time.time()))
+
+    def restore(self, session: str, owner: str) -> str | None:
+        """The session's protocol version, if this owner started it."""
+        with self._connect() as db:
+            row = db.execute("""UPDATE mcp_sessions SET used_at=? WHERE session_digest=? AND owner=?
+                AND used_at>=? RETURNING protocol_version""",
+                (time.time(), self._digest(session), owner, time.time() - self._LIFETIME_SECONDS)).fetchone()
+        return None if row is None else str(row[0])
+
+    def remove(self, session: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM mcp_sessions WHERE session_digest=?", (self._digest(session),))
+
+
 class _UnauthenticatedLimiter:
     """Bounds public requests that carry no valid access token, per client and in total."""
 
@@ -332,6 +382,7 @@ class MCPStreamableHTTPServer:
         token_validator: Callable[[str], bool] | None = None,
         allow_anonymous_loopback: bool = False,
         oauth: OAuthProvider | None = None,
+        session_db: str | Path | None = None,
     ) -> None:
         if oauth is not None and allow_anonymous_loopback:
             # A tunnel connects from loopback, so this would expose the server.
@@ -369,6 +420,20 @@ class MCPStreamableHTTPServer:
         self._connection_tasks: set[asyncio.Task] = set()
         self._shutdown_event = asyncio.Event()
         self._limiter = _UnauthenticatedLimiter()
+        self._session_store = None if session_db is None else _SessionStore(session_db)
+
+    def _restore_session(self, session: str | None, owner: str, last_event_id: str) -> None:
+        if self._session_store is None or not session or session in self._sessions:
+            return
+        version = self._session_store.restore(session, owner)
+        if version is None:
+            return
+        self._sessions[session] = owner
+        self._session_protocol_versions[session] = version
+        self._session_log_levels[session] = ""
+        # Events from before the restart are gone; go on counting after them.
+        if last_event_id.isascii() and last_event_id.isdigit() and len(last_event_id) < 16:
+            self._session_event_ids[session] = int(last_event_id)
 
     async def _rate_limited(self, writer: asyncio.StreamWriter, headers: dict[str, str]) -> bool:
         """Count one unauthenticated public request; answer 429 and return True over the limit."""
@@ -1167,6 +1232,7 @@ class MCPStreamableHTTPServer:
                 return
 
             token_digest = self._token_owner(token)
+            self._restore_session(headers.get("mcp-session-id"), token_digest, headers.get("last-event-id", ""))
             if method == "GET":
                 session = headers.get("mcp-session-id", "")
                 if self._sessions.get(session) != token_digest:
@@ -1217,6 +1283,8 @@ class MCPStreamableHTTPServer:
                 self._session_log_levels.pop(session, None)
                 self._events.pop(session, None)
                 self._session_event_ids.pop(session, None)
+                if self._session_store is not None:
+                    self._session_store.remove(session)
                 async with self._event_condition:
                     self._event_condition.notify_all()
                 await self._response(writer, 200)
@@ -1335,6 +1403,8 @@ class MCPStreamableHTTPServer:
                 self._sessions[new_session] = token_digest
                 self._session_protocol_versions[new_session] = negotiated_version
                 self._session_log_levels[new_session] = ""
+                if self._session_store is not None:
+                    self._session_store.add(new_session, token_digest, negotiated_version)
                 result = {
                     "protocolVersion": negotiated_version,
                     "capabilities": {"tools": {"listChanged": False}, "logging": {}},

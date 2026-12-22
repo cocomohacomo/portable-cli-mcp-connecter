@@ -4,15 +4,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import math
+import re
+import time
 from typing import Any, Awaitable, Callable, Mapping
-
-from .store import TERMINAL_STATES, IdempotencyConflict, StoreError
 
 from .adapter import AdapterRequest
 from .bridge import SessionEventBridge
-from .capabilities import CapabilityRegistry
+from .capabilities import Capability, CapabilityRegistry, ProviderCapabilities
+from .security import ApprovalBroker
+from .store import TERMINAL_STATES, IdempotencyConflict, StoreError, redact_sensitive
 
 
 class GatewayAuthorizationError(PermissionError):
@@ -32,19 +33,61 @@ class MissingRequiredClientCapability(PermissionError):
 MAX_WAIT_SECONDS = 45.0
 MAX_ACTIVE_RUNS = 8
 
-# Reads a session.send run back from the ledger; it never calls the provider.
-RUN_RESULT = "run.result"
+# Tools around session.send. They share its scope, read the ledger, and never
+# start provider work of their own.
+RUN_RESULT, RUN_CANCEL, RUN_LIST = "run.result", "run.cancel", "run.list"
+APPROVAL_DECIDE = "approval.decide"
+_RUN_ID = {"type": "string", "minLength": 1, "maxLength": 100, "description": "The run_id returned by the send tool."}
+_SESSION_ID = {
+    "type": "string", "minLength": 1, "maxLength": 100,
+    "description": "Continue this earlier conversation, with everything the agent did and learned in it. "
+                   "Use the session_id shown with an earlier answer. Leave it out to start a new conversation.",
+}
 _RUN_RESULT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "run_id": {"type": "string", "minLength": 1, "maxLength": 100,
-                   "description": "The run_id returned by the send tool."},
+        "run_id": _RUN_ID,
         "wait_seconds": {"type": "integer", "minimum": 0, "maximum": int(MAX_WAIT_SECONDS),
                          "description": "How long to wait for the run to finish. Default: the maximum."},
     },
     "required": ["run_id"],
     "additionalProperties": False,
 }
+_RUN_CANCEL_SCHEMA: dict[str, Any] = {
+    "type": "object", "properties": {"run_id": _RUN_ID}, "required": ["run_id"], "additionalProperties": False,
+}
+_RUN_LIST_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
+_APPROVAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "approval_id": {"type": "string", "minLength": 1, "maxLength": 100},
+        "action": {"type": "string", "minLength": 1, "maxLength": 20_000,
+                   "description": "The requested action, copied exactly, so that the user sees what is decided."},
+        "allow": {"type": "boolean", "description": "true to let the agent do it, false to refuse."},
+    },
+    "required": ["approval_id", "action", "allow"],
+    "additionalProperties": False,
+}
+_MAX_ACTION_CHARS = 4_000
+
+
+def _action(details: Mapping[str, Any]) -> str:
+    """What an approval would allow, in full, or visibly cut."""
+    name, tool_input = details.get("tool_name"), details.get("tool_input")
+    if isinstance(name, str) and isinstance(tool_input, Mapping):
+        rest = {key: value for key, value in tool_input.items() if key not in ("command", "description")}
+        if isinstance(tool_input.get("command"), str):
+            text = f"{name}: {tool_input['command']}"
+            if rest:
+                text += f" {json.dumps(rest, ensure_ascii=False)}"
+        else:
+            text = f"{name}: {json.dumps(dict(tool_input), ensure_ascii=False)}"
+    else:
+        text = json.dumps(dict(details), ensure_ascii=False)
+    text = text.strip()
+    if len(text) > _MAX_ACTION_CHARS:
+        text = f"{text[:_MAX_ACTION_CHARS]}… [cut; {len(text)} characters in total]"
+    return text
 
 
 Authorizer = Callable[[str, str], bool]
@@ -109,7 +152,12 @@ class MCPGatewayService:
         registry: CapabilityRegistry,
         bridge: SessionEventBridge,
         authorizer: Authorizer,
+        *,
+        approvals: ApprovalBroker | None = None,
+        remote_approvals: bool = True,
     ) -> None:
+        self.approvals = approvals
+        self.remote_approvals = remote_approvals
         self.registry = registry
         self.bridge = bridge
         self.authorizer = authorizer
@@ -130,32 +178,66 @@ class MCPGatewayService:
         tools = []
         for provider in self.registry.list_providers():
             for capability in provider.capabilities:
-                if not capability.executable:
+                # Continuing is a session.send argument; alone, session.resume does nothing useful.
+                if not capability.executable or capability.capability_id == "session.resume":
                     continue
                 scope = f"{provider.provider_id}:{capability.capability_id}"
                 if not self.authorizer(access_token, scope):
                     continue
-                description = capability.description or capability.title
                 if capability.capability_id == "session.send":
-                    result_tool = _tool_name(provider.provider_id, RUN_RESULT)
-                    description += (
-                        f" A run that takes longer than {self.max_wait_seconds:.0f} seconds keeps going in the "
-                        f"background and returns a run_id; call {result_tool} with it to get the answer."
-                    )
-                    tools.append({
-                        "name": result_tool,
-                        "description": "Wait for a run started by "
-                                       f"{_tool_name(provider.provider_id, 'session.send')} and return its answer. "
-                                       "Call it again while the run is still in progress.",
-                        "inputSchema": _RUN_RESULT_SCHEMA,
-                        "annotations": {"readOnlyHint": True},
-                    })
+                    tools.extend(self._send_tools(provider, capability))
+                    continue
                 tools.append({
                     "name": _tool_name(provider.provider_id, capability.capability_id),
-                    "description": description,
+                    "description": capability.description or capability.title,
                     "inputSchema": dict(capability.input_schema),
                 })
         return sorted(tools, key=lambda item: item["name"])
+
+    def _send_tools(self, provider: ProviderCapabilities, capability: Capability) -> list[dict[str, Any]]:
+        def name(capability_id: str) -> str:
+            return _tool_name(provider.provider_id, capability_id)
+
+        send = name("session.send")
+        tools = [
+            {"name": send,
+             "description": f"{capability.description or capability.title} A run that takes longer than "
+                            f"{self.max_wait_seconds:.0f} seconds keeps going in the background and returns a "
+                            f"run_id; call {name(RUN_RESULT)} with it to follow the work and get the answer. "
+                            "Several runs can work at the same time.",
+             "inputSchema": self._send_schema(provider, capability)},
+            {"name": name(RUN_RESULT),
+             "description": f"Wait for a run started by {send} and return its answer. While it is still working, "
+                            "return what the agent has done so far and any action it needs approval for. "
+                            "Call it again until the run has finished.",
+             "inputSchema": _RUN_RESULT_SCHEMA, "annotations": {"readOnlyHint": True}},
+            {"name": name(RUN_LIST),
+             "description": f"List the latest runs started by {send} with their run_id, state and session_id, "
+                            "for example to find a run whose reply was lost.",
+             "inputSchema": _RUN_LIST_SCHEMA, "annotations": {"readOnlyHint": True}},
+            {"name": name(RUN_CANCEL),
+             "description": f"Stop a run started by {send}. What the agent already did stays done.",
+             "inputSchema": _RUN_CANCEL_SCHEMA},
+        ]
+        if self.approvals is not None and self.remote_approvals:
+            tools.append({
+                "name": name(APPROVAL_DECIDE),
+                "description": "Answer an approval request of a running agent. The action runs on the user's "
+                               "computer. Show the user the exact action and call this only with the decision they "
+                               "made for it; never decide yourself. Then returns the run like "
+                               f"{name(RUN_RESULT)}.",
+                "inputSchema": _APPROVAL_SCHEMA,
+                "annotations": {"readOnlyHint": False, "destructiveHint": True},
+            })
+        return tools
+
+    @staticmethod
+    def _send_schema(provider: ProviderCapabilities, capability: Capability) -> dict[str, Any]:
+        schema = dict(capability.input_schema)
+        resume = provider.get("session.resume")
+        if resume is not None and resume.executable:
+            schema["properties"] = {**schema.get("properties", {}), "session_id": _SESSION_ID}
+        return schema
 
     async def call_tool(
         self,
@@ -171,12 +253,17 @@ class MCPGatewayService:
     ) -> dict[str, Any]:
         if not access_token:
             raise GatewayAuthorizationError("missing access token")
-        # Whoever may start a run may also read its answer.
-        scope = f"{provider_id}:{'session.send' if capability_id == RUN_RESULT else capability_id}"
+        run_tools = {RUN_RESULT: self._run_result, RUN_LIST: self._run_list,
+                     RUN_CANCEL: self._run_cancel, APPROVAL_DECIDE: self._approval_decide}
+        # Whoever may start a run may also follow and stop it.
+        scope = f"{provider_id}:{'session.send' if capability_id in run_tools else capability_id}"
         if not self.authorizer(access_token, scope):
             raise GatewayAuthorizationError("token lacks required capability scope")
-        if capability_id == RUN_RESULT:
-            return await self._run_result(provider_id, arguments.get("arguments"))
+        if capability_id in run_tools:
+            values = arguments.get("arguments")
+            if not isinstance(values, Mapping):
+                raise ValueError("arguments must be an object")
+            return await run_tools[capability_id](provider_id, values)
         capability = self.registry.resolve(provider_id, capability_id, require_available=True)
         if not isinstance(arguments, Mapping):
             raise ValueError("tool arguments must be an object")
@@ -186,7 +273,8 @@ class MCPGatewayService:
         payload = arguments.get("arguments")
         if not isinstance(payload, Mapping):
             raise ValueError("arguments must be an object")
-        _validate_schema(payload, capability.input_schema)
+        _validate_schema(payload, capability.input_schema if capability_id != "session.send" else
+                         self._send_schema(self.registry.get_provider(provider_id), capability))
         if arguments.get("session_id") is not None:
             # Continuing a session is a separate operation; do not let it ride
             # on session.send while it is still unverified for this provider.
@@ -319,7 +407,7 @@ class MCPGatewayService:
         if capability.capability_id == "session.send":
             if response["result"] is None:
                 response["result"] = self._stored_result(run)
-            response["text"] = self._run_text(run, response["result"])
+            response["text"] = await self._run_text(run, response["result"])
         return response
 
     async def _send(self, provider_id: str, request: AdapterRequest):
@@ -337,7 +425,7 @@ class MCPGatewayService:
             # Never runs it twice; raises if the same ID carries a different request.
             await self.bridge.execute(provider_id, request)
         # asyncio.wait leaves the run alone when this caller times out or goes away.
-        await asyncio.wait({task}, timeout=self.max_wait_seconds)
+        await self._wait(provider_id, request_id, task, self.max_wait_seconds)
         if not task.done():
             return self.bridge.store.get_run_by_request_id(request_id), None, created
         try:
@@ -354,24 +442,87 @@ class MCPGatewayService:
         if not task.cancelled():
             task.exception()  # Mark as retrieved; the ledger already records it.
 
-    async def _run_result(self, provider_id: str, arguments: Any) -> dict[str, Any]:
-        if not isinstance(arguments, Mapping):
-            raise ValueError("arguments must be an object")
-        _validate_schema(arguments, _RUN_RESULT_SCHEMA)
-        store = self.bridge.store
+    async def _wait(self, provider_id: str, request_id: str, task: asyncio.Task, seconds: float) -> None:
+        """Until the run ends, needs an approval, or the time is up."""
+        deadline = time.monotonic() + seconds
+        await asyncio.wait({task}, timeout=0)  # Let a new run enter the ledger.
+        while not task.done() and not self._pending(provider_id, request_id):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.wait({task}, timeout=min(0.5, left))
+
+    def _pending(self, provider_id: str, request_id: str) -> list[dict[str, Any]]:
+        if self.approvals is None:
+            return []
+        # Antigravity's requests carry an ID of their own, not that of the run.
+        return [item for item in self.approvals.pending() if item["provider"] == provider_id
+                and (item["request_id"] == request_id or item["request_id"] not in self._runs)]
+
+    def _find_run(self, provider_id: str, run_id: str) -> dict[str, Any]:
         try:
-            run = store.get_run(arguments["run_id"])
+            run = self.bridge.store.get_run(run_id)
         except StoreError:
             run = None
         if run is None or run["provider"] != provider_id:
             raise ValueError("no such run")
+        return run
+
+    async def _run_result(self, provider_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        _validate_schema(arguments, _RUN_RESULT_SCHEMA)
+        run = self._find_run(provider_id, arguments["run_id"])
+        return await self._follow(run, min(
+            self.max_wait_seconds, arguments.get("wait_seconds", self.max_wait_seconds)))
+
+    async def _follow(self, run: dict[str, Any], seconds: float) -> dict[str, Any]:
         task = self._runs.get(run["request_id"])
         if task is not None:
-            await asyncio.wait({task}, timeout=min(
-                self.max_wait_seconds, arguments.get("wait_seconds", self.max_wait_seconds)))
-            run = store.get_run(run["run_id"])
+            await self._wait(run["provider"], run["request_id"], task, seconds)
+            run = self.bridge.store.get_run(run["run_id"])
         result = self._stored_result(run)
-        return {"run": run, "duplicate": False, "result": result, "text": self._run_text(run, result)}
+        return {"run": run, "duplicate": False, "result": result, "text": await self._run_text(run, result)}
+
+    async def _run_cancel(self, provider_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        _validate_schema(arguments, _RUN_CANCEL_SCHEMA)
+        run = self._find_run(provider_id, arguments["run_id"])
+        if run["state"] in TERMINAL_STATES:
+            return await self._follow(run, 0)
+        progress = await self.bridge.adapters.progress(provider_id, run["request_id"])
+        run = await self._cancel(provider_id, run["request_id"])
+        if progress.get("session_id") and run["provider_session_id"] is None:
+            run = {**run, "provider_session_id": progress["session_id"]}
+        # The caller asked for this end, so it is not reported as an error.
+        text = await self._run_text(run, self._stored_result(run))
+        return {"run": {} if run["state"] == "cancelled" else run, "text": text}
+
+    async def _run_list(self, provider_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        _validate_schema(arguments, _RUN_LIST_SCHEMA)
+        lines = []
+        for run in self.bridge.store.list_runs(provider_id):
+            lines.append(f"{run['created_at'][:19]}Z run_id: {run['run_id']}, state: {run['state']}, "
+                         f"session_id: {run['provider_session_id'] or '-'}")
+        return {"run": {}, "text": "\n".join(lines) or "No runs yet."}
+
+    async def _approval_decide(self, provider_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        if self.approvals is None or not self.remote_approvals:
+            raise GatewayAuthorizationError("approvals are decided on the computer itself")
+        _validate_schema(arguments, _APPROVAL_SCHEMA)
+        pending = next((item for item in self.approvals.pending()
+                        if item["approval_id"] == arguments["approval_id"] and item["provider"] == provider_id), None)
+        if pending is None:
+            raise ValueError("no such pending approval; it may have expired")
+        # Clients show the arguments when they ask the user, so they must be true.
+        if arguments["action"].strip() != _action(pending["details"]):
+            raise ValueError("action does not match the requested action; copy it exactly")
+        if not self.approvals.decide(pending["approval_id"], allow=arguments["allow"]):
+            raise ValueError("no such pending approval; it may have expired")
+        request_id = pending["request_id"]
+        if request_id not in self._runs:
+            active = [item for item in self.bridge.store.list_runs(provider_id) if item["request_id"] in self._runs]
+            if not active:
+                return {"run": {}, "text": "The decision was recorded."}
+            request_id = active[0]["request_id"]
+        return await self._follow(self.bridge.store.get_run_by_request_id(request_id), self.max_wait_seconds)
 
     def _stored_result(self, run: Mapping[str, Any]) -> dict[str, Any] | None:
         for event in self.bridge.store.get_events(run["run_id"]):
@@ -379,23 +530,52 @@ class MCPGatewayService:
                 return json.loads(event["payload_json"])
         return None
 
-    @staticmethod
-    def _run_text(run: Mapping[str, Any], result: Mapping[str, Any] | None) -> str:
+    async def _run_text(self, run: Mapping[str, Any], result: Mapping[str, Any] | None) -> str:
         """The tool result as the calling model reads it: the answer, then the run state."""
-        run_id, state = run["run_id"], run["state"]
+        run_id, state, provider_id = run["run_id"], run["state"], run["provider"]
         if state not in TERMINAL_STATES:
-            result_tool = _tool_name(run["provider"], RUN_RESULT)
-            return (f"The agent is still working (run_id: {run_id}). "
-                    f"Call {result_tool} with this run_id to wait for the answer. Do not send the task again.")
+            return await self._progress_text(run)
         payload = result["payload"] if result is not None else {}
         lines = [str(payload["text"])] if payload.get("text") else []
         if payload.get("truncated"):
             lines.append("[The answer was cut off because it is too long.]")
         if state == "unknown":
             lines.append("[It is not known whether the agent finished. Check the outcome before sending the task again.]")
+        elif state == "cancelled":
+            lines.append("[The run was stopped. What it had already done stays done.]")
         elif state != "succeeded":
             lines.append(f"[The run {state}: {payload.get('error') or run.get('error_code') or 'no details'}]")
-        lines.append(f"[run_id: {run_id}, state: {state}]")
+        session_id = run.get("provider_session_id") or (result or {}).get("provider_session_id")
+        resume = self.registry.get_provider(provider_id).get("session.resume")
+        if session_id and resume is not None and resume.executable:
+            lines.append(f"[run_id: {run_id}, state: {state}, session_id: {session_id} "
+                         f"(pass it to {_tool_name(provider_id, 'session.send')} to continue this conversation)]")
+        else:
+            lines.append(f"[run_id: {run_id}, state: {state}]")
+        return "\n\n".join(lines)
+
+    async def _progress_text(self, run: Mapping[str, Any]) -> str:
+        run_id, provider_id = run["run_id"], run["provider"]
+        lines = []
+        activity = (await self.bridge.adapters.progress(provider_id, run["request_id"])).get("activity")
+        if activity:
+            lines.append("Latest activity:\n" + "\n".join(f"- {line}" for line in redact_sensitive(activity)))
+        pending = self._pending(provider_id, run["request_id"])
+        for item in pending:
+            left = max(0, int(item["expires_at"] - time.time()))
+            request = (f"The agent needs approval within {left} seconds (approval_id: {item['approval_id']}) "
+                       f"for this action:\n{_action(item['details'])}")
+            if self.remote_approvals:
+                request += ("\nShow the user the exact action and ask whether to allow it. Then call "
+                            f"{_tool_name(provider_id, APPROVAL_DECIDE)} with their decision.")
+            else:
+                request += "\nOnly the user can allow it, on the computer itself (approval-list, approval-decide)."
+            lines.append(request)
+        follow = _tool_name(provider_id, RUN_RESULT)
+        lines.append(f"The agent is {'waiting' if pending else 'still working'} (run_id: {run_id}). "
+                     + ("" if pending and self.remote_approvals else
+                        f"Call {follow} with this run_id to wait for the answer. ")
+                     + "Do not send the task again.")
         return "\n\n".join(lines)
 
     async def cancel_tool(
@@ -413,9 +593,14 @@ class MCPGatewayService:
         run = self.bridge.store.get_run_by_request_id(request_id)
         if run["provider"] != provider_id:
             raise ValueError("request provider does not match persisted run")
+        return await self._cancel(provider_id, request_id)
+
+    async def _cancel(self, provider_id: str, request_id: str) -> dict[str, Any]:
         try:
             return await self.bridge.cancel(provider_id, request_id)
         finally:
+            if self.approvals is not None:
+                self.approvals.withdraw(provider_id, request_id)
             task = self._runs.get(request_id)
             if task is not None:
                 task.cancel()

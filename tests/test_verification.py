@@ -1,6 +1,7 @@
 """Only behaviorally verified capabilities may reach the MCP tool catalog."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -19,6 +20,7 @@ from portable_cli_mcp.gateway import MCPGatewayService
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
 from portable_cli_mcp.providers.detection import identify_cli, resolve_command
 from portable_cli_mcp.runtime import Runtime
+from portable_cli_mcp.verification import PROBES
 
 # A stand-in for `agy acp`. "good" answers the probe, "echo" repeats the prompt,
 # "refuse" stops without an answer and "signed-out" needs a sign-in.
@@ -87,11 +89,11 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
                     "request_id": "early", "arguments": {"prompt": "hi"}})
             outcome = await runtime.adapter_host.verify_capability("antigravity", "session.send")
             self.assertTrue(outcome.verified, outcome.detail)
-            self.assertEqual(self.tools(gateway), ["antigravity__run__result", "antigravity__session__send"])
+            self.assertEqual(self.tools(gateway), ANTIGRAVITY_TOOLS)
 
         # A restart keeps the verification for the same CLI and settings.
         async with self.running("good") as (runtime, gateway):
-            self.assertEqual(self.tools(gateway), ["antigravity__run__result", "antigravity__session__send"])
+            self.assertEqual(self.tools(gateway), ANTIGRAVITY_TOOLS)
             others = [c for c in runtime.capabilities.get_provider("antigravity").capabilities
                       if c.capability_id != "session.send"]
             self.assertTrue(others)
@@ -159,6 +161,10 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cli.main(["--root", str(self.root), "verify", "claude"]), 2)
 
 
+ANTIGRAVITY_TOOLS = ["antigravity__run__cancel", "antigravity__run__list",
+                     "antigravity__run__result", "antigravity__session__send"]
+
+
 class FakeClaudeClient:
     instances: list["FakeClaudeClient"] = []
     result = {"is_error": False, "subtype": "success", "result": "done"}
@@ -202,10 +208,64 @@ class ClaudeSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(old.connected)
         self.assertNotIn("resume", new.options)
         self.assertEqual(new.options["cli_path"], str(Path.cwd() / "bin/claude"))
+        self.assertEqual(new.options["system_prompt"], {"type": "preset", "preset": "claude_code"})
         await self.send(session_id="s2")
-        self.assertEqual(len(FakeClaudeClient.instances), 2)
-        await self.send(session_id="other")
-        self.assertEqual(FakeClaudeClient.instances[-1].options["resume"], "other")
+        self.assertEqual(FakeClaudeClient.instances[-1].options["resume"], "s2")
+        self.assertFalse(any(client.connected for client in FakeClaudeClient.instances))
+        with self.assertRaises(ValueError):
+            await self.send(session_id="--dangerous")
+
+    async def test_tasks_run_side_by_side_but_one_conversation_does_not(self):
+        release, active = asyncio.Event(), []
+
+        class Slow(FakeClaudeClient):
+            async def receive_response(self):
+                active.append(self)
+                yield SimpleNamespace(model="m", session_id="live", parent_tool_use_id=None, content=[
+                    SimpleNamespace(name="Bash", input={"command": "npm   test"})])
+                yield SimpleNamespace(model="m", parent_tool_use_id="t", content=[SimpleNamespace(text="inner")])
+                await release.wait()
+                async for message in super().receive_response():
+                    yield message
+
+            async def interrupt(self):
+                release.set()
+
+        self.adapter._client_type = Slow
+
+        def start(request_id, **payload):
+            return asyncio.create_task(self.adapter.invoke(
+                AdapterRequest(request_id, "session.send", {"prompt": "hi", **payload})))
+
+        tasks = [start("a"), start("b"), start("c", session_id="same"), start("d", session_id="same")]
+        while len(active) < 3:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(active), 3)
+        self.assertEqual(await self.adapter.progress("a"), {
+            "session_id": "live", "activity": ["Bash: npm test", "(subagent) inner"]})
+        self.assertEqual(await self.adapter.progress("missing"), {})
+        self.assertTrue(await self.adapter.cancel("a"))
+        results = await asyncio.gather(*tasks)
+        self.assertEqual([r.status for r in results], ["failed", "completed", "completed", "completed"])
+        self.assertEqual(results[0].payload["error"], "cancelled")
+        self.assertNotIn("inner", results[1].payload["text"])
+        self.assertFalse(await self.adapter.cancel("a"))
+
+    async def test_resume_probe_needs_a_real_memory(self):
+        remembered = {}
+
+        async def invoke(request, forget=False):
+            session, prompt = request.payload.get("session_id"), request.payload["prompt"]
+            if session is None:
+                remembered["s"] = prompt
+                return SimpleNamespace(status="completed", payload={"text": "OK"}, provider_session_id="s")
+            text = "?" if forget else remembered[session]
+            return SimpleNamespace(status="completed", payload={"text": text}, provider_session_id=session)
+
+        probe = PROBES["session.resume"]
+        self.assertTrue((await probe(invoke, 1))[0])
+        self.assertFalse((await probe(lambda request: invoke(request, forget=True), 1))[0])
 
     async def test_error_and_missing_results_are_failures(self):
         for result, error in (

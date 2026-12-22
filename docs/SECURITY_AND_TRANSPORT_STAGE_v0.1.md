@@ -43,7 +43,14 @@
 
 ## Long runs
 
-A Claude chat ends a tool call after 240 seconds, and a Claude Code session was seen to end one after 60. `session.send` therefore waits 45 seconds at most, then returns a `run_id` while the run continues. `run.result` reads the ledger, needs the same scope as `session.send`, and never calls the provider. At most 8 runs are active at once; Claude CLI runs are executed one after another.
+A Claude chat ends a tool call after 240 seconds, and a Claude Code session was seen to end one after 60. `session.send` therefore waits 45 seconds at most, then returns a `run_id` while the run continues. `run.result` reads the ledger, needs the same scope as `session.send`, and never calls the provider. At most 8 runs are active at once, four per provider; each Claude run has its own CLI process, and turns of one conversation never overlap.
+
+### Following a run from the caller
+
+- `run.result`, `run.list`, `run.cancel` and `approval.decide` need the `session.send` scope of the same provider. They never start provider work.
+- `approval.decide` lets the connected client answer approval requests. The owner chose this on 2026-12-23; `"remote_approvals": false` keeps decisions on the host. The call must repeat the exact action, so a client that asks its user before each call shows what would run. The server cannot prove that a person decided: a client set to allow this tool automatically removes that check.
+- `AskUserQuestion` is refused with the hint to end the turn with the question; the caller can answer by continuing the conversation.
+- MCP sessions survive a restart. Only a digest of the session ID, its owner and the protocol version are stored, for 30 days after the last use.
 
 ## Host credential lifecycle
 

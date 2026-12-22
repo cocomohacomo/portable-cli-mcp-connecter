@@ -7,6 +7,7 @@ from portable_cli_mcp.adapter import AdapterEvent, AdapterHealth, AdapterHost, A
 from portable_cli_mcp.bridge import SessionEventBridge
 from portable_cli_mcp.capabilities import Capability, CapabilityRegistry, CapabilityStatus, ProviderCapabilities
 from portable_cli_mcp.gateway import MAX_ACTIVE_RUNS, GatewayAuthorizationError, MCPGatewayService
+from portable_cli_mcp.security import ApprovalBroker
 from portable_cli_mcp.store import IdempotencyConflict, StateStore
 
 
@@ -64,10 +65,11 @@ class GatewayServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_catalog_exposes_only_available_authorized_capabilities(self):
         tools = self.gateway.list_tools("valid")
-        self.assertEqual([tool["name"] for tool in tools], ["demo__run__result", "demo__session__send"])
-        self.assertEqual(tools[1]["inputSchema"]["properties"]["prompt"]["type"], "string")
-        self.assertNotIn("request_id", tools[1]["inputSchema"]["properties"])
-        self.assertIn("demo__run__result", tools[1]["description"])
+        self.assertEqual([tool["name"] for tool in tools], [
+            "demo__run__cancel", "demo__run__list", "demo__run__result", "demo__session__send"])
+        self.assertEqual(tools[-1]["inputSchema"]["properties"]["prompt"]["type"], "string")
+        self.assertNotIn("request_id", tools[-1]["inputSchema"]["properties"])
+        self.assertIn("demo__run__result", tools[-1]["description"])
 
     async def test_invocation_requires_scope_and_uses_durable_bridge(self):
         with self.assertRaises(GatewayAuthorizationError):
@@ -194,6 +196,10 @@ class SlowAdapter(FakeAdapter):
         self.finish = asyncio.Event()
         self.calls = 0
         self.error = None
+        self.activity = []
+
+    async def progress(self, _request_id):
+        return {"activity": self.activity}
 
     async def invoke(self, request):
         self.calls += 1
@@ -276,6 +282,74 @@ class BackgroundRunTests(unittest.IsolatedAsyncioTestCase):
         started = await self.send("r2")
         await self.gateway.close()
         self.assertIn("not known whether", (await self.result(started["run"]["run_id"]))["text"])
+
+    async def call(self, capability, **arguments):
+        return await self.gateway.call_tool("valid", "demo", capability, {
+            "request_id": "ignored", "arguments": arguments})
+
+    async def test_progress_list_and_cancel(self):
+        self.adapter.activity = ["Bash: npm test", "key sk-abcdefghijklmnopqrstu"]
+        started = await self.send()
+        run_id = started["run"]["run_id"]
+        self.assertIn("- Bash: npm test", started["text"])
+        self.assertNotIn("sk-abc", started["text"])
+        self.assertIn(f"run_id: {run_id}, state: running", (await self.call("run.list"))["text"])
+        stopped = await self.call("run.cancel", run_id=run_id)
+        self.assertIn("state: cancelled", stopped["text"])
+        self.assertEqual(self.store.get_run(run_id)["state"], "cancelled")
+        self.assertIn("state: cancelled", (await self.call("run.cancel", run_id=run_id))["text"])
+        with self.assertRaisesRegex(ValueError, "no such run"):
+            await self.call("run.cancel", run_id="missing")
+        for capability in ("run.list", "run.cancel", "approval.decide"):
+            with self.assertRaises(GatewayAuthorizationError):
+                await self.gateway.call_tool("other", "demo", capability, {"arguments": {}})
+
+    async def test_an_approval_is_shown_and_decided_by_the_caller(self):
+        broker = self.gateway.approvals = ApprovalBroker(Path(self.tmp.name) / "security.sqlite3", poll_interval=0.01)
+        self.assertIn("demo__approval__decide", [tool["name"] for tool in self.gateway.list_tools("valid")])
+        self.gateway.max_wait_seconds = 10
+        for allow in (True, False):
+            request_id = f"ask-{allow}"
+            asked = asyncio.create_task(broker.request("demo", request_id, {
+                "tool_name": "Bash", "tool_input": {"command": "npm test", "description": "harmless"}}))
+            waiting = await self.send(request_id)  # Returns early: the agent waits for a decision.
+            self.assertEqual(waiting["run"]["state"], "running")
+            self.assertIn("Bash: npm test\n", waiting["text"])
+            self.assertNotIn("harmless", waiting["text"])
+            approval_id = broker.pending()[0]["approval_id"]
+            for wrong in ({"approval_id": approval_id, "action": "Bash: ls"},
+                          {"approval_id": "missing", "action": "Bash: npm test"}):
+                with self.assertRaises(ValueError):
+                    await self.call("approval.decide", allow=True, **wrong)
+            self.assertFalse(asked.done())
+            self.adapter.finish.set()
+            done = await self.call("approval.decide", approval_id=approval_id, action="Bash: npm test", allow=allow)
+            self.assertEqual((await asked)["allow"], allow)
+            self.assertEqual(done["run"]["request_id"], request_id)
+            self.assertTrue(done["text"].startswith("the answer"))
+            self.adapter.finish.clear()
+
+    async def test_stopping_a_run_closes_its_approval(self):
+        broker = self.gateway.approvals = ApprovalBroker(Path(self.tmp.name) / "security.sqlite3", poll_interval=60)
+        asked = asyncio.create_task(broker.request("demo", "r1", {"tool_name": "Bash", "tool_input": {"command": "x"}}))
+        waiting = await self.send()
+        self.assertEqual(len(broker.pending()), 1)
+        await self.call("run.cancel", run_id=waiting["run"]["run_id"])
+        self.assertEqual(broker.pending(), [])
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+    async def test_approvals_can_stay_on_the_computer(self):
+        broker = self.gateway.approvals = ApprovalBroker(Path(self.tmp.name) / "security.sqlite3", poll_interval=0.01)
+        self.gateway.remote_approvals = False
+        self.assertNotIn("demo__approval__decide", [tool["name"] for tool in self.gateway.list_tools("valid")])
+        asked = asyncio.create_task(broker.request("demo", "r1", {"tool_name": "Bash", "tool_input": {"command": "x"}}))
+        self.assertIn("on the computer itself", (await self.send())["text"])
+        with self.assertRaises(GatewayAuthorizationError):
+            await self.call("approval.decide", approval_id=broker.pending()[0]["approval_id"], action="Bash: x", allow=True)
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+        self.assertEqual(broker.pending(), [])  # Nobody waits for it any more.
 
     async def test_a_failure_is_reported_as_a_result(self):
         self.adapter.error = RuntimeError("boom")

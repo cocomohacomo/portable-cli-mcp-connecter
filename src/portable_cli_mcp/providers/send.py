@@ -23,7 +23,7 @@ SEND_INPUT_SCHEMA: dict[str, Any] = {
 }
 
 SEND_LIMITATIONS = (
-    "Every call starts a new conversation; continuing one needs session.resume, which is verified separately",
+    "Continuing a conversation needs session.resume, which is verified separately",
     "Only a prompt round trip is verified, not tool use, permissions or cancellation",
 )
 
@@ -31,7 +31,9 @@ SEND_LIMITATIONS = (
 def send_description(agent: str) -> str:
     return (
         f"Send one task to the local {agent} CLI agent and return its final answer. "
-        "Each call starts a new conversation, so include all needed context in the prompt."
+        "The agent works on the user's computer and can use its own tools there, such as reading and editing "
+        "files, running commands and searching the web. It does not see this chat, so include all needed "
+        "context in the prompt."
     )
 
 

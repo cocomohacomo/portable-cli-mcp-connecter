@@ -250,7 +250,7 @@ class AntigravityACPAdapter:
 
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
-                 approval_broker: Any | None = None, approval_timeout: float = 120.0) -> None:
+                 approval_broker: Any | None = None, approval_timeout: float = 600.0) -> None:
         self.command, self.args = resolve_command(command), args
         # Absolute from here on: request paths are resolved inside the workspace,
         # so a relative setting such as "work" must not be applied twice.

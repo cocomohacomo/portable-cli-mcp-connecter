@@ -86,7 +86,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
 
 USBを挿し、`F:\pcmc\PortableCLI.pyw` をダブルクリックして「起動」を押します。「動作中」になればClaudeから使えます。終わるときは「終了」を押し、「USBを取り外せます。」と出てからUSBを取り外します。ウィンドウを閉じても同じように終了します。
 
-別の画面でサーバーが既に動いている場合は、終了して起動し直すかを確認します。ローカルのポートは空いている番号を自動で選びます。この画面は `src` のコードを直接使うため、コードの更新は `git pull` だけで済みます。`runtime.json` を変えたときは、止めてから `verify` をやり直してください。PowerShellで手順5を実行しても起動できます（終了は `Ctrl+C`）。
+別の画面でサーバーが既に動いている場合は、終了して起動し直すかを確認します。ローカルのポートは空いている番号を自動で選びます。この画面は `src` のコードを直接使うため、コードの更新は `git pull` だけで済みます。CLIや `runtime.json` を変えた後の最初の起動では、CLIの動作確認（`verify`）も自動で行います。PowerShellで手順5を実行しても起動できます（終了は `Ctrl+C`）。
 
 別のPCでは、手順1の `pip install`、手順2のトークン登録、手順4をそのPCでも行います。
 
@@ -94,14 +94,11 @@ USBを挿し、`F:\pcmc\PortableCLI.pyw` をダブルクリックして「起動
 
 - **長い依頼**: Claude側は1回の呼び出しを一定時間で打ち切ります（チャットは240秒、Claude Codeのセッションでは60秒を確認）。そのため45秒を超えた依頼は裏で続け、Claudeが `run__result` で答えを受け取ります。1件の上限は1時間です。
 - **ファイルの変更**: 手順3の設定（`"permission_mode": "acceptEdits"`）では、Claude CLIは `work` 内のファイルの作成・編集・移動・削除を承認なしで行います。Claude Webからの依頼だけでファイルが変わるため、`work` には消えて困るファイルの原本を置かないでください。
-- **承認が必要な操作**: `work` の外の変更や、その他のコマンド実行には、PC側の承認が必要です。Antigravityにはこの設定が効かないため、Antigravityが求める承認は従来どおりです。120秒以内に承認しないと拒否されます。
-
-  ```powershell
-  py -m portable_cli_mcp.cli --root portable-runtime approval-list
-  py -m portable_cli_mcp.cli --root portable-runtime approval-decide 表示されたID --allow
-  ```
-
-  Claude CLIの編集も毎回承認したい場合は、`permission_mode` の項目を消します。設定を変えたら `verify claude` をやり直します。
+- **承認が必要な操作**: コマンドの実行、`work` の外の変更、Webページの取得などは、1件ずつ承認が必要です。エージェントが承認を待つと、Claudeのチャットに操作の内容が表示されます。許可するか拒否するかを答えると、Claudeが `approval__decide` で伝えます。10分以内に答えないと拒否されます。コネクターの設定では、`approval__decide` を「常に確認」のままにしてください。自動許可にすると、あなたが見ないままコマンドが動くことがあります。
+- **承認の設定**: `runtime.json` の最上位に `"remote_approvals": false` を加えると、承認はPCでしかできなくなります（`approval-list` と `approval-decide 表示されたID --allow`）。Claude CLIのファイル編集も毎回承認したい場合は、`permission_mode` の項目を消します。
+- **使えるツール**: Claude CLIは、ファイルの読み書き、検索、PowerShell、Web検索、サブエージェントなど、そのCLIが標準で持つツールをすべて使えます。`work` に置いた `CLAUDE.md` やスキルも読ませる場合は、`claude` の `options` に `"setting_sources": ["project"]` を加えます。
+- **続きの依頼**: 答えに付く `session_id` を使って、Claudeが同じ会話を続けられます。会話の記録は、USBではなくそのPCの `%USERPROFILE%\.claude` に残ります。
+- **同時実行と中止**: 複数の依頼を同時に進められます（1つのCLIにつき4件まで）。「止めて」と頼むと `run__cancel` で中止します。
 - **接続の取り消し**: `oauth-revoke --all` ですべての接続を無効にします。
 - **ngrok無料プランの上限**: 月に1 GB、20,000リクエストです。
 

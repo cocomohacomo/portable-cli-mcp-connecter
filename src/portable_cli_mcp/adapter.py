@@ -301,6 +301,16 @@ class AdapterHost:
         self._cancelled_requests.add(request_id)
         return await adapter.cancel(request_id)
 
+    async def progress(self, provider_id: str, request_id: str) -> dict[str, Any]:
+        """Best effort: what a running request has done so far, or nothing."""
+        progress = getattr(self._adapters.get(provider_id), "progress", None)
+        if progress is None:
+            return {}
+        try:
+            return dict(await progress(request_id))
+        except Exception:
+            return {}
+
     def _record_behavioral_success(
         self, provider_id: str, request: AdapterRequest, evidence_kind: str
     ) -> None:

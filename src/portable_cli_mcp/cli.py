@@ -12,13 +12,13 @@ import socket
 import sqlite3
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, discover_portable_root, initialize_layout, load_config
 from .runtime import Runtime
-from .verification import PROBES
+from .verification import DEFAULT_PROBES, PROBES
 
 
 DEFAULT_PORT = 8765
@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Send one real test prompt to a configured CLI and publish the capability only if it works",
     )
     verify.add_argument("provider", choices=("claude", "antigravity"))
-    verify.add_argument("--capability", default="session.send", choices=sorted(PROBES))
+    verify.add_argument("--capability", choices=sorted(PROBES), help="Check only this one")
     verify.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for the reply (1..3600)")
     commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
     serve = commands.add_parser("serve", help="Run the authenticated MCP Streamable HTTP endpoint on loopback")
@@ -67,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--public-url", help="HTTPS origin of the tunnel (https://host); enables OAuth for Claude on the web")
     serve.add_argument("--tunnel", action="store_true",
                        help="Open the ngrok tunnel from config/runtime.json once the server is ready")
+    serve.add_argument("--verify-missing", action="store_true",
+                       help="First run `verify` for configured CLIs that have not passed it with these settings")
     serve.add_argument("--stop-with-stdin", action="store_true",
                        help="Shut down when standard input closes (used by the start/stop window)")
     issue = commands.add_parser("token-issue", help="Issue a scoped bearer token (shown once)")
@@ -117,9 +119,15 @@ def main(argv: list[str] | None = None) -> int:
             config = dataclasses.replace(
                 config, adapters={}, workers={args.provider: config.workers[args.provider]}
             )
-            outcome = asyncio.run(_verify(Runtime(root, config), args.provider, args.capability, args.timeout))
-            print(json.dumps(dataclasses.asdict(outcome), ensure_ascii=False, indent=2))
-            return 0 if outcome.verified else 1
+            capabilities = (args.capability,) if args.capability else DEFAULT_PROBES[args.provider]
+            outcomes = asyncio.run(_verify(Runtime(root, config), args.provider, capabilities, args.timeout))
+            verified = all(outcome.verified for outcome in outcomes)
+            print(json.dumps({
+                "provider_id": args.provider, "verified": verified,
+                "checks": [{"capability_id": outcome.capability_id, "verified": outcome.verified,
+                            "detail": outcome.detail} for outcome in outcomes],
+            }, ensure_ascii=False, indent=2))
+            return 0 if verified else 1
         runtime = Runtime(root, config)
         if args.command == "probe":
             from .providers.detection import detect_antigravity, detect_claude, resolve_command
@@ -222,7 +230,8 @@ def main(argv: list[str] | None = None) -> int:
             if port is None:
                 port = free_port() if args.tunnel else DEFAULT_PORT
             asyncio.run(_serve(runtime, args.host, port, args.public_url, use_tunnel=args.tunnel,
-                               stop_with_stdin=args.stop_with_stdin))
+                               stop_with_stdin=args.stop_with_stdin,
+                               verify_missing=args.verify_missing))
             return 0
         report = runtime.status() if args.command == "status" else runtime.health()
         report.update({
@@ -237,10 +246,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
-async def _verify(runtime: Runtime, provider: str, capability: str, timeout: float):
+async def _verify(runtime: Runtime, provider: str, capabilities: Sequence[str], timeout: float):
     await runtime.start()
     try:
-        return await runtime.adapter_host.verify_capability(provider, capability, timeout_seconds=timeout)
+        outcomes = []
+        for capability in capabilities:
+            outcomes.append(await runtime.adapter_host.verify_capability(
+                provider, capability, timeout_seconds=timeout))
+            if not outcomes[-1].verified:
+                break  # The later checks build on this one.
+        return outcomes
     finally:
         await runtime.stop()
 
@@ -270,7 +285,7 @@ def _on_stdin_closed(callback: Callable[[], object]) -> None:
 
 async def _serve(
     runtime: Runtime, host: str, port: int, public_url: str | None = None, *, use_tunnel: bool = False,
-    stop_with_stdin: bool = False,
+    stop_with_stdin: bool = False, verify_missing: bool = False,
 ) -> None:
     import signal
     from .gateway import MCPGatewayService
@@ -301,8 +316,11 @@ async def _serve(
     await runtime.start()
     gateway = MCPGatewayService(runtime.capabilities, runtime.bridge,
                                 lambda token, scope: runtime.token_broker.authorize(token, scope)
-                                or (oauth is not None and oauth.authorize(token, scope)))
+                                or (oauth is not None and oauth.authorize(token, scope)),
+                                approvals=runtime.approval_broker,
+                                remote_approvals=runtime.config.remote_approvals)
     server = MCPStreamableHTTPServer(gateway, host=host, port=port, oauth=oauth,
+                                     session_db=runtime.data_dir / "security.sqlite3",
                                      token_validator=lambda token: runtime.token_broker.authenticate(token)
                                      and runtime.token_broker.authorize(token, "mcp:connect"))
 
@@ -312,6 +330,14 @@ async def _serve(
 
     waiters: set[asyncio.Task] = {asyncio.create_task(stopped.wait()), asyncio.create_task(stop_on_request())}
     try:
+        if verify_missing:
+            checking = asyncio.create_task(_verify_missing(runtime))
+            waiters.add(checking)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if not checking.done():
+                return
+            waiters.discard(checking)
+            checking.result()
         await server.start()
         if tunnel is not None:
             # Opened last and closed first, so the public URL never points at nothing.
@@ -345,6 +371,26 @@ async def _serve(
         await gateway.close()
         backup = await runtime.stop()
         print(json.dumps({"state": "stopped", "backup": str(backup)}, ensure_ascii=False), flush=True)
+
+
+async def _verify_missing(runtime: Runtime) -> None:
+    """Publish what works now; a CLI that fails stays hidden and does not stop the others."""
+    for provider_id in runtime.config.workers:
+        for capability_id in DEFAULT_PROBES[provider_id]:
+            try:
+                capability = runtime.capabilities.get_provider(provider_id).get(capability_id)
+                if capability is not None and capability.executable:
+                    continue
+                print(json.dumps({"state": "verifying", "provider": provider_id,
+                                  "capability": capability_id}), flush=True)
+                outcome = await runtime.adapter_host.verify_capability(provider_id, capability_id)
+                verified, detail = outcome.verified, outcome.detail
+            except Exception as exc:
+                verified, detail = False, f"{type(exc).__name__}: {exc}"
+            print(json.dumps({"state": "verified" if verified else "unverified", "provider": provider_id,
+                              "capability": capability_id, "detail": detail}, ensure_ascii=False), flush=True)
+            if not verified:
+                break  # The later checks build on this one.
 
 
 async def _supervise(runtime: Runtime) -> None:

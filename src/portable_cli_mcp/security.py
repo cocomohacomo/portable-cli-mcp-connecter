@@ -283,11 +283,24 @@ class ApprovalBroker:
                 return json.loads(row[1] or "{}")
             if row and row[2] <= time.time():
                 break
-            await asyncio.sleep(self.poll_interval)
+            try:
+                await asyncio.sleep(self.poll_interval)
+            except asyncio.CancelledError:
+                self._expire(approval_id)  # Nobody waits for the decision any more.
+                raise
+        self._expire(approval_id)
+        raise TimeoutError("approval decision was not received before expiry")
+
+    def _expire(self, approval_id: str) -> None:
         with self._connect() as db:
             db.execute("UPDATE approvals SET state='expired' WHERE approval_id=? AND state='pending'",
                        (approval_id,))
-        raise TimeoutError("approval decision was not received before expiry")
+
+    def withdraw(self, provider: str, request_id: str) -> None:
+        """Close the open requests of a run that was stopped."""
+        with self._connect() as db:
+            db.execute("""UPDATE approvals SET state='expired'
+                WHERE provider=? AND request_id=? AND state='pending'""", (provider, request_id))
 
     def decide(self, approval_id: str, *, allow: bool, decision: dict[str, Any] | None = None) -> bool:
         if not isinstance(allow, bool):

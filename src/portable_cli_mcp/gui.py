@@ -75,7 +75,7 @@ class ServerProcess:
         if self.running:
             return
         command = [console_python(), "-m", "portable_cli_mcp.cli", "--root", str(self.root),
-                   "serve", "--stop-with-stdin"]
+                   "serve", "--stop-with-stdin", "--verify-missing"]
         command += ["--tunnel"] if self.tunnel else ["--port", "0"]
         self._stop_requested_at = None
         self._process = subprocess.Popen(
@@ -116,6 +116,9 @@ class ServerProcess:
         return False
 
 
+CHECKS = {"session.send": "応答", "session.resume": "会話の継続"}
+
+
 def describe(line: str) -> tuple[str | None, str]:
     """Turn one line of server output into (new state, text for the log)."""
     try:
@@ -124,8 +127,18 @@ def describe(line: str) -> tuple[str | None, str]:
         event = None
     state = event.get("state") if isinstance(event, dict) else None
     if state == "serving":
-        tools = "、".join(event.get("tools") or ()) or "なし（verify を実行してください）"
+        tools = "、".join(event.get("tools") or ()) or "なし（CLIの設定とログインを確認してください）"
         return "serving", f"公開しました: {event.get('public_mcp_url') or event.get('address')}\n使えるツール: {tools}"
+    name = f"{event.get('provider')} の{CHECKS.get(event.get('capability'), '動作')}" if state else ""
+    if state == "verifying":
+        return None, f"{name}を確認しています。"
+    if state == "verified":
+        return None, f"{name}: 確認できました。"
+    if state == "unverified":
+        hint = ""
+        if "auth_required" in str(event.get("detail")) or "Not logged in" in str(event.get("detail")):
+            hint = "\nそのCLIを直接起動してログインしてから、起動し直してください。"
+        return None, f"{name}: 使えません（{event.get('detail')}）。{hint}"
     if state == "stopped":
         return "stopped", "終了処理が完了しました。"
     return None, line
@@ -206,7 +219,7 @@ class App:
             self.show("エラー")
             return
         self.was_running = True
-        self.write("起動しています。1分ほどかかることがあります。")
+        self.write("起動しています。初回や設定を変えた後は、CLIの確認に数分かかることがあります。")
         self.show("起動中…")
 
     def stop(self) -> None:

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -6,6 +7,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from test_verification import FAKE_AGY
 
 from portable_cli_mcp import cli, gui, takeover
 from portable_cli_mcp.config import initialize_layout
@@ -47,6 +50,21 @@ class ServerProcessTests(unittest.TestCase):
             lines = self.run_until_exit(server)
             self.assertEqual(gui.describe(lines[-1])[0], "stopped")
             self.assertEqual(server._process.returncode, 0)
+
+    def test_a_cli_that_fails_its_check_is_reported_and_does_not_stop_the_server(self):
+        (self.root / "work").mkdir()
+        script = self.root / "fake_agy.py"
+        script.write_text(FAKE_AGY, encoding="utf-8")
+        (self.root / "config/runtime.json").write_text(json.dumps({"workers": {"antigravity": {"options": {
+            "command": sys.executable, "args": ["-u", str(script), "signed-out"], "workspace": "work"}}}}), encoding="utf-8")
+        server = gui.ServerProcess(self.root, tunnel=False)
+        server.start()
+        self.addCleanup(server._process.kill)
+        lines = [server.lines.get(timeout=40) for _ in range(3)]
+        server.request_stop()
+        self.run_until_exit(server)
+        self.assertEqual([json.loads(line)["state"] for line in lines], ["verifying", "unverified", "serving"])
+        self.assertIn("ログイン", gui.describe(lines[1])[1])
 
     def test_failure_is_shown(self):
         server = gui.ServerProcess(self.root)

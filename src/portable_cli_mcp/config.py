@@ -30,6 +30,10 @@ class RuntimeConfig:
     # Used only by `serve --tunnel`. The ngrok authtoken never belongs here.
     tunnel: dict[str, Any] = field(default_factory=dict)
 
+    # Whoever may start a run may also answer its approval requests. False keeps
+    # them on this computer (`approval-list`, `approval-decide`).
+    remote_approvals: bool = True
+
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "RuntimeConfig":
         if not isinstance(value, dict):
@@ -58,6 +62,8 @@ class RuntimeConfig:
                 raise ConfigError(f"{name} must be a non-empty relative path")
             if ".." in Path(raw).parts:
                 raise ConfigError(f"{name} must not escape the portable root")
+        if not isinstance(self.remote_approvals, bool):
+            raise ConfigError("remote_approvals must be true or false")
         if not isinstance(self.adapters, dict):
             raise ConfigError("adapters must be an object")
         if not isinstance(self.workers, dict):
