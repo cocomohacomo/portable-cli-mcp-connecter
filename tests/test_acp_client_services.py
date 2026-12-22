@@ -81,6 +81,23 @@ class ACPClientServiceTests(unittest.TestCase):
                 self.assertEqual(broker.requests[0][2]["action"], "terminal.create")
         asyncio.run(run())
 
+    def test_terminal_approval_details_redact_secret_like_arguments(self):
+        safe = AntigravityACPAdapter._approval_safe_args([
+            "--api-token", "top-secret-value",
+            "--header", "Authorization: Bearer another-secret",
+            "--name=public",
+            "--token=inline-secret",
+        ])
+        self.assertEqual(safe, [
+            "--api-token", "[REDACTED]",
+            "--header", "[REDACTED]",
+            "--name=public",
+            "--token=[REDACTED]",
+        ])
+        self.assertNotIn("top-secret-value", repr(safe))
+        self.assertNotIn("another-secret", repr(safe))
+        self.assertNotIn("inline-secret", repr(safe))
+
     def test_terminal_environment_and_unapproved_launch_fail_closed(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
