@@ -19,10 +19,21 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
 
    PR 18をマージした後は、`-b claude/project-thread-fvtfr6` を省きます。`pip install` に `-e` は付けません。付けるとドライブ文字が記録され、文字が変わったときに起動できなくなります。コードを更新したら `pip install` をやり直します。
 
-2. **ngrokの準備**: [ngrok](https://dashboard.ngrok.com/)の無料アカウントを作り、Windows版の `ngrok.exe` を `portable-runtime\bin` に置きます。ダッシュボードで固定ドメイン（Domains）と認証トークン（Your Authtoken）を確認し、トークンをこのPCに登録します。トークンはUSBではなく、PCの `%LocalAppData%\ngrok\ngrok.yml` に保存されます。
+2. **ngrokとCLIの準備**: [ngrok](https://dashboard.ngrok.com/)の無料アカウントを作り、Windows版の `ngrok.exe` を `portable-runtime\bin` に置きます。ダッシュボードで固定ドメイン（Domains）と認証トークン（Your Authtoken）を確認し、トークンをこのPCに登録します。トークンはUSBではなく、PCの `%LocalAppData%\ngrok\ngrok.yml` に保存されます。
 
    ```powershell
    .\portable-runtime\bin\ngrok.exe config add-authtoken 自分のトークン
+   ```
+
+   続けて、2つのCLIも `bin` に置きます。USBの別の場所に既にある場合は、コピーせずに手順3でその場所を書いても構いません。まだなければ、公式のインストーラーで一度PCに入れてからコピーします（[Claude Code](https://code.claude.com/docs/en/setup)、[Antigravity CLI](https://antigravity.google/docs/cli/acp/)）。
+
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   irm https://antigravity.google/cli/install.ps1 | iex
+   copy "$env:USERPROFILE\.local\bin\claude.exe" portable-runtime\bin\
+   copy "$env:LOCALAPPDATA\agy\bin\agy.exe" portable-runtime\bin\
+   .\portable-runtime\bin\claude.exe --version
+   .\portable-runtime\bin\agy.exe --version
    ```
 
 3. **設定**: `portable-runtime\config\runtime.json` の `workers` と `tunnel` を次のように書き換えます。`cli_path` と `command` は実際の場所に合わせます。相対パスは `portable-runtime` が起点です。使わないCLIの項目は削除します。
@@ -41,7 +52,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
    }
    ```
 
-4. **CLIへのログインと動作確認**: `claude.exe` と `agy.exe` をそれぞれ直接起動してログインし、終了します。続けて次を実行し、どちらも `"verified": true` になることを確認します。契約中の利用枠を少し使います。
+4. **CLIへのログインと動作確認**: `.\portable-runtime\bin\claude.exe` と `.\portable-runtime\bin\agy.exe` をそれぞれ直接起動してログインし、終了します。続けて次を実行し、どちらも `"verified": true` になることを確認します。契約中の利用枠を少し使います。
 
    ```powershell
    py -m portable_cli_mcp.cli --root portable-runtime verify claude
