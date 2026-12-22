@@ -727,12 +727,18 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
             for event_id in range(2, 514)
         ]
         self.server._session_event_ids[session] = 513
-        reader, writer, status, _ = await self.request(
+        reader, writer, status, headers = await self.request(
             "GET", session=session, accept="text/event-stream", last_event_id=0
         )
         self.assertEqual(status, 409)
+        # Consume the complete HTTP error body before closing the client
+        # transport. Leaving unread response bytes can stall wait_closed on
+        # some asyncio/Python combinations.
+        body_length = int(headers.get("content-length", "0"))
+        if body_length:
+            await asyncio.wait_for(reader.readexactly(body_length), 3)
         writer.close()
-        await writer.wait_closed()
+        await asyncio.wait_for(writer.wait_closed(), 3)
 
 
 if __name__ == "__main__":
