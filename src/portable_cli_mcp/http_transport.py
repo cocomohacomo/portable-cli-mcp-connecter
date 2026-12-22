@@ -1352,10 +1352,14 @@ class MCPStreamableHTTPServer:
             except (ConnectionError, OSError):
                 pass
         finally:
-            if current_task is not None:
-                self._connection_tasks.discard(current_task)
             writer.close()
             try:
                 await writer.wait_closed()
             except OSError:
                 pass
+            finally:
+                # Keep the handler visible to close() until its transport is
+                # fully closed; otherwise loop teardown can inherit a task
+                # that the server no longer tracks.
+                if current_task is not None:
+                    self._connection_tasks.discard(current_task)
