@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import importlib.util
+import math
+import re
+from urllib.parse import urlsplit
 from typing import Any, Mapping
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
@@ -30,16 +33,53 @@ def _plain(value: Any) -> Any:
 
 class ClaudeAgentSDKAdapter:
     provider_id = "claude"
-    adapter_version = "0.1.0"
+    adapter_version = "0.2.0"
 
-    def __init__(self, *, cwd: str | None = None, permission_mode: str | None = None,
-                 model: str | None = None, max_turns: int | None = None,
-                 hooks: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self, *, cwd: str | None = None, permission_mode: str | None = None,
+        model: str | None = None, max_turns: int | None = None,
+        hooks: Mapping[str, Any] | None = None,
+        approval_broker: Any = None, approval_timeout: float = 120.0,
+        credential_broker: Any = None,
+        allowed_tools: list[str] | None = None,
+        disallowed_tools: list[str] | None = None,
+        mcp_servers: Mapping[str, Any] | None = None,
+        setting_sources: list[str] | None = None,
+        system_prompt: str | None = None, add_dirs: list[str] | None = None,
+        max_budget_usd: float | None = None, fallback_model: str | None = None,
+    ) -> None:
         self.cwd = cwd
         self.permission_mode = permission_mode
         self.model = model
         self.max_turns = max_turns
         self._hooks = dict(hooks or {})
+        self._validate_hook_config(self._hooks)
+        self.approval_broker = approval_broker
+        self.credential_broker = credential_broker
+        if isinstance(approval_timeout, bool) or not isinstance(approval_timeout, (int, float)) or not 1 <= approval_timeout <= 3600:
+            raise ValueError("approval_timeout must be between 1 and 3600 seconds")
+        self.approval_timeout = float(approval_timeout)
+        self.allowed_tools = self._string_list(allowed_tools, "allowed_tools")
+        self.disallowed_tools = self._string_list(disallowed_tools, "disallowed_tools")
+        self.mcp_servers = self._validate_mcp_servers(mcp_servers if mcp_servers is not None else {})
+        self.setting_sources = self._string_list(setting_sources, "setting_sources")
+        self.system_prompt = system_prompt
+        self.add_dirs = self._string_list(add_dirs, "add_dirs")
+        self.max_budget_usd = max_budget_usd
+        self.fallback_model = fallback_model
+        if permission_mode not in (None, "default", "acceptEdits", "plan", "dontAsk", "auto"):
+            raise ValueError("unsupported or unsafe permission mode")
+        if max_budget_usd is not None:
+            try:
+                finite_budget = math.isfinite(float(max_budget_usd))
+            except (OverflowError, TypeError, ValueError):
+                finite_budget = False
+            if (
+                isinstance(max_budget_usd, bool)
+                or not isinstance(max_budget_usd, (int, float))
+                or not finite_budget or max_budget_usd <= 0
+            ):
+                raise ValueError("max_budget_usd must be a finite positive number")
         self._sdk: Any = None
         self._client: Any = None
         self._lock = asyncio.Lock()
@@ -47,6 +87,203 @@ class ClaudeAgentSDKAdapter:
         self._version = "not-installed"
         self._session_id: str | None = None
         self._active_request: str | None = None
+        self._available_tools: list[str] = []
+
+    @classmethod
+    def _validate_hook_config(cls, hooks: Mapping[str, Any]) -> None:
+        if not isinstance(hooks, Mapping):
+            raise ValueError("hooks must be an object")
+        for event, rules in hooks.items():
+            if event != "PreToolUse" or not isinstance(rules, list):
+                raise ValueError("only declarative PreToolUse deny hooks are supported")
+            for rule in rules:
+                if not isinstance(rule, Mapping):
+                    raise ValueError("hook rule must be an object")
+                matcher = rule.get("matcher")
+                if matcher is not None and not isinstance(matcher, str):
+                    raise ValueError("hook matcher must be a string or null")
+                denied = cls._string_list(rule.get("deny_tools", []), "deny_tools")
+                if not denied:
+                    raise ValueError("PreToolUse deny hook requires at least one deny_tools entry")
+                reason = rule.get("reason", "Blocked by portable CLI policy")
+                if not isinstance(reason, str) or not reason:
+                    raise ValueError("hook reason must be a non-empty string")
+
+    @staticmethod
+    def _string_list(value: Any, name: str) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError(f"{name} must be a list of non-empty strings")
+        return list(value)
+
+    @classmethod
+    def _contains_portable_mcp_secret(cls, value: Any) -> bool:
+        if isinstance(value, Mapping):
+            for key, nested in value.items():
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                # These are non-secret references/format controls used to look
+                # up host-held credentials at connection time.
+                if normalized in {"authref", "authheader", "authprefix"}:
+                    continue
+                if normalized in {"env", "headers"} or any(
+                    marker in normalized
+                    for marker in ("authorization", "token", "secret", "password", "apikey", "credential")
+                ):
+                    return True
+                if cls._contains_portable_mcp_secret(nested):
+                    return True
+        elif isinstance(value, (list, tuple)):
+            return any(cls._contains_portable_mcp_secret(item) for item in value)
+        return False
+
+    @classmethod
+    def _validate_mcp_servers(cls, value: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise ValueError("mcp_servers must be an object")
+        result: dict[str, Any] = {}
+        for name, config in value.items():
+            if not isinstance(name, str) or not name or not isinstance(config, Mapping):
+                raise ValueError("each MCP server needs a name and object configuration")
+            if cls._contains_portable_mcp_secret(config):
+                raise ValueError("MCP credentials must be supplied through a host credential provider, not worker config")
+            kind = config.get("type")
+            if kind is not None and kind not in ("http", "sse"):
+                raise ValueError("MCP server type must be http or sse")
+            if kind in ("http", "sse"):
+                url = config.get("url")
+                if not isinstance(url, str):
+                    raise ValueError("remote MCP server requires a URL")
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                    raise ValueError("remote MCP URL must be an HTTP(S) URL without embedded credentials")
+            if "command" in config and not isinstance(config.get("command"), str):
+                raise ValueError("MCP stdio command must be a string")
+            auth_ref = config.get("auth_ref")
+            if auth_ref is not None:
+                if kind not in ("http", "sse") or not isinstance(auth_ref, str) or not auth_ref:
+                    raise ValueError("auth_ref requires a remote HTTP/SSE MCP server and a non-empty reference")
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", auth_ref):
+                    raise ValueError("MCP auth_ref must be a safe credential identifier")
+                header = config.get("auth_header", "Authorization")
+                prefix = config.get("auth_prefix", "Bearer ")
+                if (
+                    not isinstance(header, str)
+                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", header)
+                    or not isinstance(prefix, str) or len(prefix) > 64
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix)
+                ):
+                    raise ValueError("MCP auth header or prefix is invalid")
+            elif "auth_header" in config or "auth_prefix" in config:
+                raise ValueError("MCP auth_header and auth_prefix require auth_ref")
+            result[name] = dict(config)
+        return result
+
+    def _resolved_mcp_servers(self) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for name, config in self.mcp_servers.items():
+            spec = dict(config)
+            auth_ref = spec.pop("auth_ref", None)
+            header = spec.pop("auth_header", "Authorization")
+            prefix = spec.pop("auth_prefix", "Bearer ")
+            if auth_ref is not None:
+                broker = self.credential_broker
+                if broker is None:
+                    from ..security import HostCredentialBroker
+                    broker = HostCredentialBroker()
+                secret = broker.get("mcp", auth_ref)
+                if (
+                    not isinstance(secret, str) or not secret
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in secret)
+                ):
+                    raise AdapterError(f"host credential reference is unavailable or invalid for MCP server {name!r}")
+                spec["headers"] = {header: prefix + secret}
+            resolved[name] = spec
+        return resolved
+
+    async def _permission_callback(self, tool_name: str, input_data: dict[str, Any], context: Any):
+        from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
+        if self.approval_broker is None:
+            return PermissionResultDeny(message="No approval broker is available; tool call denied")
+        request_id = self._active_request or "claude-unbound"
+        try:
+            decision = await self.approval_broker.request(
+                "claude", request_id,
+                {"tool_name": tool_name, "tool_input": _plain(input_data),
+                 "session_id": self._session_id, "context": _plain(context)},
+                timeout=self.approval_timeout,
+            )
+        except (TimeoutError, Exception):
+            return PermissionResultDeny(message="Approval was not received before expiry")
+        if decision.get("allow") is True:
+            return PermissionResultAllow(updated_input=input_data)
+        return PermissionResultDeny(message="Tool call denied by operator")
+
+    def _build_hooks(self) -> dict[str, list[Any]]:
+        if not self._hooks:
+            return {}
+        from claude_agent_sdk import HookMatcher
+        built: dict[str, list[Any]] = {}
+        for event, rules in self._hooks.items():
+            if event != "PreToolUse" or not isinstance(rules, list):
+                raise ValueError("only declarative PreToolUse deny hooks are supported")
+            for rule in rules:
+                if not isinstance(rule, Mapping):
+                    raise ValueError("hook rule must be an object")
+                matcher = rule.get("matcher")
+                deny_tools = self._string_list(rule.get("deny_tools", []), "deny_tools")
+                if not deny_tools:
+                    raise ValueError("PreToolUse deny hook requires at least one deny_tools entry")
+                reason = rule.get("reason", "Blocked by portable CLI policy")
+                if matcher is not None and not isinstance(matcher, str):
+                    raise ValueError("hook matcher must be a string or null")
+                if not isinstance(reason, str) or not reason:
+                    raise ValueError("hook reason must be a non-empty string")
+                async def callback(input_data, tool_use_id, context, denied=tuple(deny_tools), why=reason):
+                    tool = input_data.get("tool_name")
+                    if denied and tool not in denied:
+                        return {}
+                    return {"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": why,
+                    }}
+                built.setdefault(event, []).append(HookMatcher(matcher=matcher, hooks=[callback]))
+        return built
+
+    def _options_kwargs(self, *, resume: str | None = None) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        for key, value in (
+            ("cwd", self.cwd), ("permission_mode", self.permission_mode),
+            ("model", self.model), ("fallback_model", self.fallback_model),
+            ("max_turns", self.max_turns), ("max_budget_usd", self.max_budget_usd),
+            ("system_prompt", self.system_prompt),
+        ):
+            if value is not None:
+                options[key] = value
+        if self.allowed_tools:
+            options["allowed_tools"] = self.allowed_tools
+        if self.disallowed_tools:
+            options["disallowed_tools"] = self.disallowed_tools
+        if self.mcp_servers:
+            # Resolve host-bound credentials only at connection time. Never persist
+            # credential values in portable config, worker startup JSON, or events.
+            options["mcp_servers"] = self._resolved_mcp_servers()
+        # SDK >=0.2 loads ambient user/project settings when this is omitted.
+        # An explicit empty list keeps a USB runtime isolated from host settings.
+        options["setting_sources"] = self.setting_sources
+        # Prevent machine/account MCP servers from being implicitly attached.
+        options["strict_mcp_config"] = True
+        if self.add_dirs:
+            options["add_dirs"] = self.add_dirs
+        # Always install the callback. Without a broker it returns PermissionResultDeny,
+        # preventing the SDK from falling back to an unmediated interactive permission path.
+        options["can_use_tool"] = self._permission_callback
+        if self._hooks:
+            options["hooks"] = self._build_hooks()
+        if resume is not None:
+            options["resume"] = resume
+        return options
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         try:
@@ -71,8 +308,13 @@ class ClaudeAgentSDKAdapter:
             ("session.delete", "Delete session"), ("session.rename", "Rename session"),
             ("session.tag", "Tag session"), ("session.subagents", "List subagents"),
             ("session.subagent_messages", "Read subagent transcript"),
-            ("permission.request", "Permission decisions"), ("hooks", "Lifecycle hooks"),
+            ("permission.request", "Permission decisions"), ("hooks", "PreToolUse policy hooks"),
             ("tools.invoke", "Native tool execution"), ("mcp.connect", "MCP server connections"),
+            ("mcp.status", "MCP server status"), ("mcp.toggle", "Enable or disable MCP server"),
+            ("mcp.reconnect", "Reconnect MCP server"),
+            ("session.set_permission_mode", "Change permission mode"),
+            ("session.set_model", "Change model"), ("session.context_usage", "Read context usage"),
+            ("session.rewind_files", "Rewind file changes"), ("session.stop_task", "Stop background task"),
             ("files.diff", "File changes and diffs"), ("terminal.io", "Terminal I/O"),
         ))
         return ProviderCapabilities(
@@ -93,18 +335,7 @@ class ClaudeAgentSDKAdapter:
         self._started = True
 
     def _new_client(self):
-        options: dict[str, Any] = {}
-        if self.cwd is not None:
-            options["cwd"] = self.cwd
-        if self.permission_mode is not None:
-            options["permission_mode"] = self.permission_mode
-        if self.model is not None:
-            options["model"] = self.model
-        if self.max_turns is not None:
-            options["max_turns"] = self.max_turns
-        if self._hooks:
-            options["hooks"] = self._hooks
-        return self._client_type(options=self._options_type(**options))
+        return self._client_type(options=self._options_type(**self._options_kwargs()))
 
     async def _connect(self):
         if not self._started:
@@ -115,6 +346,57 @@ class ClaudeAgentSDKAdapter:
         return self._client
 
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
+        if request.operation in {
+            "session.set_permission_mode", "session.set_model", "session.context_usage",
+            "session.rewind_files", "session.stop_task", "mcp.status", "mcp.toggle",
+            "mcp.reconnect",
+        }:
+            client = await self._connect()
+            if request.operation == "session.set_permission_mode":
+                mode = request.payload.get("mode")
+                allowed = {"default", "acceptEdits", "plan", "dontAsk", "auto"}
+                if mode not in allowed:
+                    raise ValueError("unsupported or unsafe permission mode")
+                await client.set_permission_mode(mode)
+                self.permission_mode = mode
+                return AdapterResult(request.request_id, "completed", {"permission_mode": mode})
+            if request.operation == "session.set_model":
+                model = request.payload.get("model")
+                if model is not None and (not isinstance(model, str) or not model.strip()):
+                    raise ValueError("model must be a non-empty string or null")
+                await client.set_model(model)
+                self.model = model
+                return AdapterResult(request.request_id, "completed", {"model": model})
+            if request.operation == "session.context_usage":
+                value = await client.get_context_usage()
+                return AdapterResult(request.request_id, "completed", {"context_usage": _plain(value)})
+            if request.operation == "session.rewind_files":
+                message_id = request.payload.get("user_message_id")
+                if not isinstance(message_id, str) or not message_id:
+                    raise ValueError("user_message_id is required")
+                value = await client.rewind_files(message_id)
+                return AdapterResult(request.request_id, "completed", {"rewound": True, "result": _plain(value)})
+            if request.operation == "session.stop_task":
+                task_id = request.payload.get("task_id")
+                if not isinstance(task_id, str) or not task_id:
+                    raise ValueError("task_id is required")
+                await client.stop_task(task_id)
+                return AdapterResult(request.request_id, "completed", {"stopped": True, "task_id": task_id})
+            if request.operation == "mcp.status":
+                value = await client.get_mcp_status()
+                return AdapterResult(request.request_id, "completed", {"mcp_status": _plain(value)})
+            if request.operation == "mcp.toggle":
+                name, enabled = request.payload.get("server_name"), request.payload.get("enabled")
+                if not isinstance(name, str) or not name or not isinstance(enabled, bool):
+                    raise ValueError("server_name and boolean enabled are required")
+                await client.toggle_mcp_server(name, enabled)
+                return AdapterResult(request.request_id, "completed", {"server_name": name, "enabled": enabled})
+            if request.operation == "mcp.reconnect":
+                name = request.payload.get("server_name")
+                if not isinstance(name, str) or not name:
+                    raise ValueError("server_name is required")
+                await client.reconnect_mcp_server(name)
+                return AdapterResult(request.request_id, "completed", {"server_name": name, "reconnected": True})
         if request.operation in {
             "session.info", "session.messages", "session.delete",
             "session.rename", "session.tag", "session.subagents",
@@ -241,18 +523,9 @@ class ClaudeAgentSDKAdapter:
             old, self._client = self._client, None
             if old is not None:
                 await old.disconnect()
-            options: dict[str, Any] = {"resume": session_id}
-            if self.cwd is not None:
-                options["cwd"] = self.cwd
-            if self.model is not None:
-                options["model"] = self.model
-            if self.permission_mode is not None:
-                options["permission_mode"] = self.permission_mode
-            if self.max_turns is not None:
-                options["max_turns"] = self.max_turns
-            if self._hooks:
-                options["hooks"] = self._hooks
-            self._client = self._client_type(options=self._options_type(**options))
+            self._client = self._client_type(
+                options=self._options_type(**self._options_kwargs(resume=session_id))
+            )
             await self._client.connect()
             self._session_id = session_id
             return AdapterResult(request.request_id, "completed", {"resumed": True}, session_id)

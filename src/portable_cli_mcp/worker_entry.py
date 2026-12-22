@@ -30,10 +30,20 @@ def _adapter(config: dict[str, Any]):
         raise ValueError("worker options must be an object")
     if provider == "claude":
         from .providers.claude_sdk import ClaudeAgentSDKAdapter
-        allowed = {"cwd", "permission_mode", "model", "max_turns", "hooks"}
+        allowed = {
+            "cwd", "permission_mode", "model", "max_turns", "hooks",
+            "approval_timeout", "allowed_tools", "disallowed_tools", "mcp_servers",
+            "setting_sources", "system_prompt", "add_dirs", "max_budget_usd",
+            "fallback_model",
+        }
         if set(options) - allowed:
             raise ValueError("unsupported Claude worker option")
-        return ClaudeAgentSDKAdapter(**options)
+        from .security import ApprovalBroker
+        approval_path = config.get("approval_db_path")
+        broker = ApprovalBroker(Path(approval_path)) if isinstance(approval_path, str) else None
+        from .security import HostCredentialBroker
+        credential_broker = HostCredentialBroker() if options.get("mcp_servers") else None
+        return ClaudeAgentSDKAdapter(**options, approval_broker=broker, credential_broker=credential_broker)
     if provider == "antigravity":
         from .providers.antigravity_acp import AntigravityACPAdapter
         allowed = {"command", "args", "workspace", "request_timeout", "approval_timeout"}

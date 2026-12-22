@@ -7,6 +7,61 @@ from portable_cli_mcp.config import ConfigError, RuntimeConfig, atomic_write_jso
 
 
 class ConfigTests(unittest.TestCase):
+    def test_validates_extended_claude_sdk_options_without_allowing_secrets(self):
+        from portable_cli_mcp.config import RuntimeConfig, ConfigError
+        config = RuntimeConfig.from_mapping({
+            "workers": {
+                "claude": {
+                    "options": {
+                        "approval_timeout": 90,
+                        "allowed_tools": ["Read", "Bash"],
+                        "disallowed_tools": ["Write"],
+                        "mcp_servers": {"docs": {
+                            "type": "http", "url": "https://example.invalid/mcp",
+                            "auth_ref": "docs-token",
+                        }},
+                        "setting_sources": ["user", "project"],
+                        "system_prompt": "Follow the project policy",
+                        "add_dirs": ["./docs"],
+                        "max_budget_usd": 2.5,
+                        "fallback_model": "claude-fallback",
+                    }
+                }
+            }
+        })
+        self.assertIn("claude", config.workers)
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({
+                "workers": {"claude": {"options": {"mcp_servers": {
+                    "private": {"type": "http", "url": "https://example.invalid/mcp",
+                                "authorization": "Bearer secret"}
+                }}}}
+            })
+
+    def test_rejects_invalid_native_provider_option_types_and_bounds(self):
+        invalid_claude = (
+            {"max_turns": True},
+            {"max_turns": 0},
+            {"setting_sources": ["host-global"]},
+            {"approval_timeout": float("inf")},
+            {"approval_timeout": 10 ** 1000},
+            {"max_budget_usd": 0},
+            {"max_budget_usd": 10 ** 1000},
+            {"allowed_tools": "Bash"},
+        )
+        for options in invalid_claude:
+            with self.subTest(options=options), self.assertRaises(ConfigError):
+                RuntimeConfig.from_mapping({"workers": {"claude": {"options": options}}})
+        invalid_antigravity = (
+            {"args": "agy acp"},
+            {"request_timeout": float("nan")},
+            {"approval_timeout": 0},
+            {"command": ""},
+        )
+        for options in invalid_antigravity:
+            with self.subTest(options=options), self.assertRaises(ConfigError):
+                RuntimeConfig.from_mapping({"workers": {"antigravity": {"options": options}}})
+
     def test_rejects_path_escape_and_shell_string(self):
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"data_dir": "../outside"})

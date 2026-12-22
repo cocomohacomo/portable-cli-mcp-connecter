@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -21,6 +22,60 @@ from .store import redact_sensitive
 
 class SecurityError(RuntimeError):
     pass
+
+
+class HostCredentialBroker:
+    """Host-bound credentials stored only through a recognized OS keyring backend."""
+
+    SERVICE = "portable-cli-mcp-connecter"
+    _TRUSTED_BACKENDS = (
+        "keyring.backends.Windows",
+        "keyring.backends.SecretService", "keyring.backends.kwallet",
+    )
+
+    @classmethod
+    def _keyring(cls):
+        try:
+            import keyring
+        except ImportError as exc:
+            raise SecurityError("host credential storage requires the optional keyring extra") from exc
+        backend = keyring.get_keyring()
+        module = type(backend).__module__
+        if not any(module == prefix or module.startswith(prefix + ".")
+                   for prefix in cls._TRUSTED_BACKENDS):
+            raise SecurityError("refusing non-OS or unrecognized keyring backend")
+        if getattr(backend, "priority", 0) <= 0:
+            raise SecurityError("no usable host OS secure credential store is available")
+        return keyring
+
+    @staticmethod
+    def _account(provider: str, credential_id: str) -> str:
+        if not isinstance(provider, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", provider):
+            raise ValueError("provider must be a lowercase identifier")
+        if not isinstance(credential_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", credential_id):
+            raise ValueError("credential_id must be 1-64 safe identifier characters")
+        return f"{provider}/{credential_id}"
+
+    def set(self, provider: str, credential_id: str, secret: str) -> None:
+        account = self._account(provider, credential_id)
+        if not isinstance(secret, str) or not secret or len(secret) > 16_384 or "\x00" in secret:
+            raise ValueError("credential must be a non-empty bounded string")
+        self._keyring().set_password(self.SERVICE, account, secret)
+
+    def get(self, provider: str, credential_id: str) -> str | None:
+        account = self._account(provider, credential_id)
+        return self._keyring().get_password(self.SERVICE, account)
+
+    def exists(self, provider: str, credential_id: str) -> bool:
+        return self.get(provider, credential_id) is not None
+
+    def delete(self, provider: str, credential_id: str) -> bool:
+        account = self._account(provider, credential_id)
+        keyring = self._keyring()
+        if keyring.get_password(self.SERVICE, account) is None:
+            return False
+        keyring.delete_password(self.SERVICE, account)
+        return True
 
 
 class TokenBroker:
