@@ -109,7 +109,7 @@ class ACPClientServiceTests(unittest.TestCase):
             self.assertEqual(elicitation, {"action": "accept", "content": {"name": "Ada", "age": 37}})
             invalid = await adapter._handle_server_request("elicitation/create", {
                 "mode": "form", "message": "Provide details",
-                "requestedSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}},
+                "requestedSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}, "additionalProperties": False},
             })
             self.assertEqual(invalid, {"action": "decline"})
         asyncio.run(run())

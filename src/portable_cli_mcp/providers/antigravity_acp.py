@@ -157,10 +157,28 @@ class ACPStdioClient:
             else:
                 result = await self.request_handler(method, dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
-        except BaseException:
+        except asyncio.CancelledError:
             cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
+            except BaseException:
+                pass
+        except PermissionError:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32001, "message": "Client-side operation was not approved"}})
+            except BaseException:
+                pass
+        except (ValueError, TypeError, FileNotFoundError):
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32602, "message": "Invalid client request parameters"}})
+            except BaseException:
+                pass
+        except Exception:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32603, "message": "Client-side operation failed"}})
             except BaseException:
                 pass
 
@@ -264,7 +282,10 @@ class AntigravityACPAdapter:
         candidate = Path(value).expanduser()
         if not candidate.is_absolute():
             candidate = self._workspace_root / candidate
-        resolved = candidate.resolve(strict=must_exist)
+        try:
+            resolved = candidate.resolve(strict=must_exist)
+        except OSError as exc:
+            raise ValueError("ACP path could not be resolved") from exc
         try:
             resolved.relative_to(self._workspace_root)
         except ValueError as exc:
