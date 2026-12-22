@@ -141,6 +141,110 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(adapter.closed)
 
 
+async def run_worker_rpc_soak(duration_seconds: float, concurrency: int) -> dict:
+    """Run an authenticated synthetic-worker soak and return bounded metrics."""
+    import statistics
+    import time
+
+    if not 0.5 <= duration_seconds <= 3600:
+        raise ValueError("duration_seconds must be between 0.5 and 3600")
+    if not 1 <= concurrency <= 32:
+        raise ValueError("concurrency must be between 1 and 32")
+
+    adapter = LoadAdapter()
+    secret = secrets.token_urlsafe(32)
+    server = AdapterWorkerRPCServer(adapter, secret, max_streams=8, stream_queue_size=4)
+    port = await server.start()
+    proxy = AdapterWorkerRPCProxy(adapter.provider_id, "127.0.0.1", port, secret)
+    latencies: list[float] = []
+    request_ids: set[str] = set()
+    sequence = 0
+    health_probes = 0
+    started = time.monotonic()
+    deadline = started + duration_seconds
+    stop_health = asyncio.Event()
+
+    async def invoke_loop():
+        nonlocal sequence
+        while time.monotonic() < deadline:
+            sequence += 1
+            request_id = f"soak-{sequence}"
+            if request_id in request_ids:
+                raise AssertionError("duplicate request id generated")
+            request_ids.add(request_id)
+            request = AdapterRequest(request_id, "echo", {"sequence": sequence})
+            call_started = time.perf_counter()
+            result = await proxy.invoke(request)
+            latencies.append(time.perf_counter() - call_started)
+            if result.request_id != request_id or result.status != "succeeded":
+                raise AssertionError(f"invalid RPC result for {request_id}")
+
+    async def health_loop():
+        nonlocal health_probes
+        while not stop_health.is_set():
+            health = await proxy.health()
+            if not health.ready:
+                raise AssertionError("worker health became not-ready during soak")
+            health_probes += 1
+            try:
+                await asyncio.wait_for(stop_health.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
+
+    try:
+        await proxy.detect_capabilities()
+        await proxy.start()
+        health_task = asyncio.create_task(health_loop())
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(invoke_loop() for _ in range(concurrency))),
+                timeout=duration_seconds + 30,
+            )
+        finally:
+            stop_health.set()
+            await asyncio.gather(health_task, return_exceptions=False)
+
+        final_health = await proxy.health()
+        elapsed = time.monotonic() - started
+        if not final_health.ready:
+            raise AssertionError("worker did not remain healthy after soak")
+        if not latencies:
+            raise AssertionError("soak completed no RPC calls")
+        if adapter.completed != len(request_ids):
+            raise AssertionError("worker completion count differs from unique request count")
+        if adapter.active != 0:
+            raise AssertionError("worker retained active invocations after soak")
+        ordered = sorted(latencies)
+
+        def percentile(value: float) -> float:
+            index = min(len(ordered) - 1, int((len(ordered) - 1) * value))
+            return ordered[index] * 1000
+
+        return {
+            "duration_seconds": round(elapsed, 3),
+            "concurrency": concurrency,
+            "completed_requests": len(request_ids),
+            "requests_per_second": round(len(request_ids) / elapsed, 2),
+            "latency_ms_p50": round(statistics.median(ordered) * 1000, 3),
+            "latency_ms_p95": round(percentile(0.95), 3),
+            "latency_ms_p99": round(percentile(0.99), 3),
+            "health_probes": health_probes,
+            "max_adapter_concurrency": adapter.max_active,
+            "active_after_soak": adapter.active,
+            "all_request_ids_unique": len(request_ids) == len(set(request_ids)),
+        }
+    finally:
+        stop_health.set()
+        await server.close()
+
+    async def test_worker_rpc_soak_preserves_results_and_health(self):
+        metrics = await run_worker_rpc_soak(duration_seconds=6.0, concurrency=8)
+        self.assertGreater(metrics["completed_requests"], 0)
+        self.assertGreater(metrics["health_probes"], 1)
+        self.assertEqual(metrics["active_after_soak"], 0)
+        self.assertTrue(metrics["all_request_ids_unique"])
+
+
 class P0HTTPAdversarialTests(unittest.IsolatedAsyncioTestCase):
     async def _read(self, raw: bytes, headers: dict[str, str], limit: int = 1024):
         reader = asyncio.StreamReader()
