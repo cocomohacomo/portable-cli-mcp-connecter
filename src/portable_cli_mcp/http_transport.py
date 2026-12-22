@@ -440,6 +440,31 @@ class MCPStreamableHTTPServer:
         finally:
             self._sse_writers.discard(writer)
 
+    async def _sse_messages_response(
+        self,
+        writer: asyncio.StreamWriter,
+        messages: list[dict[str, Any]],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        """Send ordered JSON-RPC notifications followed by the request result."""
+        extra = {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-store",
+            "Connection": "close",
+        }
+        extra.update(headers or {})
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            + "".join(f"{key}: {value}\r\n" for key, value in extra.items())
+            + "\r\n"
+        )
+        chunks = [head.encode("ascii")]
+        for message in messages:
+            data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+            chunks.append(f"event: message\ndata: {data}\n\n".encode("utf-8"))
+        writer.writelines(chunks)
+        await writer.drain()
+
     async def _sse_response(
         self,
         writer: asyncio.StreamWriter,
@@ -1227,6 +1252,7 @@ class MCPStreamableHTTPServer:
                     raise ValueError("_meta.portable-cli-mcp must be an object")
                 stream_requested = extension.get("stream", False)
                 legacy_log_level = self._session_log_levels.get(session or "", "")
+                legacy_notifications: list[dict[str, Any]] = []
                 if not isinstance(stream_requested, bool):
                     raise ValueError("_meta.portable-cli-mcp.stream must be a boolean")
                 async def publish_to_session(notification: dict[str, Any]) -> None:
@@ -1235,6 +1261,9 @@ class MCPStreamableHTTPServer:
                     await self.publish_event(
                         notification, token=token, session_id=session or ""
                     )
+                    # Streamable HTTP clients may consume progress on the POST
+                    # response itself rather than opening a separate GET SSE stream.
+                    legacy_notifications.append(dict(notification))
                 if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int)):
                     raise ValueError("tools/call requires a string or integer JSON-RPC id")
                 tool_arguments = params.get("arguments") or {}
@@ -1295,7 +1324,15 @@ class MCPStreamableHTTPServer:
                 await self._response(writer, 202)
                 return
             response_message = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
-            if "text/event-stream" in accept and "application/json" not in accept:
+            if (
+                method_name == "tools/call"
+                and progress_token is not None
+                and _accepts_media_type(accept, "text/event-stream")
+            ):
+                await self._sse_messages_response(
+                    writer, [*legacy_notifications, response_message], response_headers
+                )
+            elif "text/event-stream" in accept and "application/json" not in accept:
                 await self._sse_response(writer, response_message, response_headers)
             else:
                 await self._response(writer, 200, response_message, response_headers)
