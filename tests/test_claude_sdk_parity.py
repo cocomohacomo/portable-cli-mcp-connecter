@@ -189,6 +189,17 @@ class ClaudeParityTests(unittest.TestCase):
                 "auth_ref": "docs-token", "auth_header": "Bad Header",
             }})
 
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={
+                "remote": {"type": "http", "url": "https://example.invalid/mcp",
+                           "metadata": {"nested": {"client_secret": "secret"}}}
+            })
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={
+                "remote": {"type": "http", "url": "https://example.invalid/mcp",
+                           "transport": {"options": [{"accessToken": "secret"}]}}
+            })
+
 
 if __name__ == "__main__":
     unittest.main()
