@@ -1,0 +1,6 @@
+{"name":"nested-valid-string","valid":true,"schema":{"type":"object","properties":{"outer":{"type":"object","properties":{"label":{"type":"string","x-mcp-header":"X-Label"}}}}},"arguments":{"outer":{"label":"Iwate-01"}},"headers":{"mcp-param-x-label":"Iwate-01"}}
+{"name":"missing-header","valid":false,"schema":{"type":"object","properties":{"count":{"type":"integer","x-mcp-header":"X-Count"}}},"arguments":{"count":7},"headers":{}}
+{"name":"mismatched-header","valid":false,"schema":{"type":"object","properties":{"enabled":{"type":"boolean","x-mcp-header":"X-Enabled"}}},"arguments":{"enabled":true},"headers":{"mcp-param-x-enabled":"false"}}
+{"name":"unsafe-integer","valid":false,"schema":{"type":"object","properties":{"count":{"type":"integer","x-mcp-header":"X-Count"}}},"arguments":{"count":9007199254740992},"headers":{"mcp-param-x-count":"9007199254740992"}}
+{"name":"invalid-header-name","valid":false,"schema":{"type":"object","properties":{"label":{"type":"string","x-mcp-header":"Bad Header"}}},"arguments":{"label":"x"},"headers":{"mcp-param-bad header":"x"}}
+{"name":"array-annotation","valid":false,"schema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"string","x-mcp-header":"X-Item"}}}},"arguments":{"items":["x"]},"headers":{}}
