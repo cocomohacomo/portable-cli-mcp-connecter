@@ -58,12 +58,21 @@ class HostCredentialBroker:
 
     @staticmethod
     def _validate_secret(secret: str) -> None:
-        if not isinstance(secret, str) or not secret or len(secret) > 16_384 or "\x00" in secret:
+        if not isinstance(secret, str) or not secret or "\x00" in secret:
+            raise ValueError("credential must be a non-empty bounded string")
+        try:
+            encoded = secret.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("credential must be valid UTF-8 text") from exc
+        if len(encoded) > 16_384:
             raise ValueError("credential must be a non-empty bounded string")
 
     @staticmethod
     def _same_secret(left: str | None, right: str) -> bool:
-        return isinstance(left, str) and secrets.compare_digest(left, right)
+        return (
+            isinstance(left, str)
+            and secrets.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+        )
 
     def set(self, provider: str, credential_id: str, secret: str) -> None:
         """Store a credential and verify the OS keyring accepted the exact value."""
