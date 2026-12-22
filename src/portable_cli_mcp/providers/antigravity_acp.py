@@ -401,8 +401,12 @@ class AntigravityACPAdapter:
                     raise ValueError("terminal env entries require name and value strings")
                 name = item["name"]
                 upper = name.upper()
-                if not name.replace("_", "").isalnum() or any(part in upper for part in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "CREDENTIAL")):
-                    raise ValueError("terminal env variable name is unsafe")
+                if (
+                    len(name) > 128 or len(item["value"]) > 8192
+                    or not name.replace("_", "").isalnum()
+                    or any(part in upper for part in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "CREDENTIAL"))
+                ):
+                    raise ValueError("terminal env variable name or value is unsafe or oversized")
                 if upper in {"PATH", "SYSTEMROOT", "WINDIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"}:
                     raise ValueError("terminal env cannot override protected variables")
                 env[name] = item["value"]
