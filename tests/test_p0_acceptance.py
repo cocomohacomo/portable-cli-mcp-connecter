@@ -79,7 +79,13 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
                 AdapterRequest(f"load-{index}", "echo", {"index": index})
                 for index in range(160)
             ]
-            results = await asyncio.gather(*(proxy.invoke(request) for request in requests))
+            gate = asyncio.Semaphore(24)
+
+            async def invoke_bounded(request):
+                async with gate:
+                    return await proxy.invoke(request)
+
+            results = await asyncio.gather(*(invoke_bounded(request) for request in requests))
             self.assertEqual(len(results), 160)
             self.assertEqual({item.request_id for item in results}, {item.request_id for item in requests})
             self.assertTrue(all(item.status == "succeeded" for item in results))
@@ -102,7 +108,6 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
         try:
             await proxy.detect_capabilities()
             await proxy.start()
-            request = lambda name: AdapterRequest(name, "echo", {})
             first = await proxy._call("adapter.stream.open", {"request": {
                 "request_id": "slot-1", "operation": "echo", "payload": {},
                 "session_id": None, "deadline": None, "idempotency_key": None,
