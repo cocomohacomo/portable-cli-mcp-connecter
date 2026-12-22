@@ -114,7 +114,6 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertIsNone(process.returncode)
         process.stdin.close()
-        await process.stdin.wait_closed()
         await asyncio.wait_for(process.wait(), 3)
         self.assertEqual(process.returncode, 0)
 
