@@ -9,6 +9,7 @@ import asyncio
 import importlib.metadata
 import importlib.util
 import math
+import re
 from urllib.parse import urlsplit
 from typing import Any, Mapping
 
@@ -137,15 +138,15 @@ class ClaudeAgentSDKAdapter:
             if auth_ref is not None:
                 if kind not in ("http", "sse") or not isinstance(auth_ref, str) or not auth_ref:
                     raise ValueError("auth_ref requires a remote HTTP/SSE MCP server and a non-empty reference")
-                if not all(ch.isalnum() or ch in "._-" for ch in auth_ref) or len(auth_ref) > 64:
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", auth_ref):
                     raise ValueError("MCP auth_ref must be a safe credential identifier")
                 header = config.get("auth_header", "Authorization")
                 prefix = config.get("auth_prefix", "Bearer ")
                 if (
-                    not isinstance(header, str) or not header
-                    or len(header) > 128 or any(ch in header for ch in "\\r\\n:")
+                    not isinstance(header, str)
+                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", header)
                     or not isinstance(prefix, str) or len(prefix) > 64
-                    or any(ch in prefix for ch in "\\r\\n")
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix)
                 ):
                     raise ValueError("MCP auth header or prefix is invalid")
             elif "auth_header" in config or "auth_prefix" in config:
