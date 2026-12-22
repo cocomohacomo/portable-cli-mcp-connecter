@@ -39,6 +39,16 @@ class ACPClientServiceTests(unittest.TestCase):
                     await adapter._write_text_file({"path": str(root / "escape" / "x.txt"), "content": "no"})
         asyncio.run(run())
 
+    def test_workspace_read_enforces_actual_byte_limit(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "oversized.txt"
+                path.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+                adapter = AntigravityACPAdapter(workspace=tmp)
+                with self.assertRaises(ValueError):
+                    await adapter._read_text_file({"path": "oversized.txt"})
+        asyncio.run(run())
+
     def test_workspace_write_requires_explicit_approval(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
