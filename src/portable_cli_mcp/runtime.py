@@ -16,6 +16,7 @@ from .bridge import SessionEventBridge
 from .security import TokenBroker, ApprovalBroker
 from .worker_protocol import WorkerIdentity
 from .worker_rpc import AdapterWorkerRPCProxy
+from .status_registry import StatusRegistry
 
 
 class Runtime:
@@ -65,8 +66,11 @@ class Runtime:
         )
         self.recovered_runs = 0
         self.instance_lock = InstanceLock(self.data_dir / "runtime.lock")
+        self.status_registry = StatusRegistry(self.data_dir / "runtime-status.json")
         self._started = False
         self._worker_monitor_task = None
+        self._heartbeat_task = None
+        self._status_publish_error: str | None = None
         self._registered_workers: set[str] = set()
         self._worker_generations: dict[str, WorkerIdentity] = {}
         self._worker_generation_attempted: dict[str, WorkerIdentity] = {}
@@ -78,6 +82,7 @@ class Runtime:
             if integrity != ["ok"]:
                 raise RuntimeError(f"State store integrity check failed: {integrity}")
             self.recovered_runs = self.store.mark_interrupted_unknown()
+            self.status_registry.publish("starting", {"state": "starting", "ready": False})
             await self.supervisor.start()
             statuses = {item.name: item for item in self.supervisor.statuses}
             for provider_id, name in self._worker_names.items():
@@ -85,10 +90,19 @@ class Runtime:
                 if status is not None and status.state == "running" and isinstance(status.worker, dict):
                     await self._connect_worker(provider_id, status.worker)
             self._started = True
+            import asyncio
+            self._publish_status()
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
             if self._worker_names:
-                import asyncio
                 self._worker_monitor_task = asyncio.create_task(self._monitor_workers())
-        except BaseException:
+        except BaseException as exc:
+            try:
+                self.status_registry.publish("degraded", {
+                    "state": "degraded", "ready": False,
+                    "startup_error": type(exc).__name__,
+                })
+            except Exception:
+                pass
             try:
                 await self.adapter_host.close()
             finally:
@@ -97,6 +111,52 @@ class Runtime:
                 finally:
                     self.instance_lock.release()
             raise
+
+    def _publish_status(self) -> None:
+        try:
+            health = self.health()
+            state = "healthy" if health.get("ready") else "degraded"
+            self.status_registry.publish(state, health)
+            self._status_publish_error = None
+        except Exception as exc:
+            self._status_publish_error = type(exc).__name__
+
+    async def _heartbeat_loop(self) -> None:
+        import asyncio
+        while self._started:
+            self._publish_status()
+            await asyncio.sleep(1.0)
+
+    def status(self) -> dict[str, object]:
+        """Return the latest cross-process runtime snapshot and lease freshness."""
+        snapshot = self.status_registry.read()
+        if snapshot is None:
+            return {
+                "state": "not_running",
+                "ready": False,
+                "source": "status_registry",
+                "runtime_status": None,
+            }
+        runtime_status = {
+            "instance_id": snapshot["instance_id"],
+            "pid": snapshot["pid"],
+            "sequence": snapshot["sequence"],
+            "heartbeat_age_seconds": snapshot["heartbeat_age_seconds"],
+            "stale_after_seconds": snapshot["stale_after_seconds"],
+            "fresh": snapshot["fresh"],
+            "state": snapshot["state"],
+        }
+        if not snapshot["fresh"]:
+            return {
+                "state": "stale",
+                "ready": False,
+                "source": "status_registry",
+                "runtime_status": runtime_status,
+            }
+        report = dict(snapshot["health"])
+        report["source"] = "live_registry"
+        report["runtime_status"] = runtime_status
+        return report
 
     async def _connect_worker(self, provider_id: str, worker: dict[str, object]) -> None:
         identity = WorkerIdentity.from_dict(worker["identity"])
@@ -155,8 +215,18 @@ class Runtime:
             raise
 
     async def stop(self) -> Path:
+        shutdown_errors = []
         try:
-            shutdown_errors = []
+            try:
+                self.status_registry.publish("stopping", {
+                    "state": "stopping", "ready": False,
+                })
+            except Exception:
+                pass
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+                await __import__("asyncio").gather(self._heartbeat_task, return_exceptions=True)
+                self._heartbeat_task = None
             if self._worker_monitor_task is not None:
                 self._worker_monitor_task.cancel()
                 await __import__("asyncio").gather(self._worker_monitor_task, return_exceptions=True)
@@ -182,6 +252,14 @@ class Runtime:
             return backup
         finally:
             self._started = False
+            try:
+                final_state = "degraded" if shutdown_errors else "stopped"
+                self.status_registry.publish(final_state, {
+                    "state": final_state, "ready": False,
+                    "shutdown_errors": [type(error).__name__ for error in shutdown_errors],
+                })
+            except Exception:
+                pass
             self._registered_workers.clear()
             self._worker_generations.clear()
             self._worker_generation_attempted.clear()
