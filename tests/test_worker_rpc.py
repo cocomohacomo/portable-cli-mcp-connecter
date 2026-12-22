@@ -179,14 +179,15 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         await self.server.close()
 
         replacement_adapter = FakeAdapter()
+        replacement_secret = secrets.token_urlsafe(32)
         replacement_server = AdapterWorkerRPCServer(
-            replacement_adapter, secrets.token_urlsafe(32), stream_idle_timeout=1.0,
+            replacement_adapter, replacement_secret, stream_idle_timeout=1.0,
         )
         replacement_port = await replacement_server.start()
         try:
             replacement_proxy = AdapterWorkerRPCProxy(
                 "fake", "127.0.0.1", replacement_port,
-                secrets.token_urlsafe(32), expected_identity=previous_identity,
+                replacement_secret, expected_identity=previous_identity,
             )
             with self.assertRaisesRegex(IPCError, "generation"):
                 await replacement_proxy.detect_capabilities()
