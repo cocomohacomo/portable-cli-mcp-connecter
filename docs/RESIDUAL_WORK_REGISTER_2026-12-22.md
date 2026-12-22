@@ -94,7 +94,7 @@ The modern profile is implemented and is undergoing official conformance validat
 | P1 | Claude | Permission callback, declarative PreToolUse deny hooks, MCP controls, session store/subagent helpers implemented. Remaining: custom tool lifecycle, complete hook event coverage, live authenticated CLI/session tests, version-specific parity matrix | SDK minimum/latest contract tests, fake SDK tests, authenticated live CLI matrix |
 | P1 | Antigravity | ACP filesystem, terminal lifecycle, form elicitation, permission and cancellation handling implemented with fake-provider coverage. Remaining: complete negotiated-method/schema audit and authenticated live ACP conformance | ACP protocol fixture matrix and authenticated Antigravity CLI tests |
 | P1 | Security | Host-bound MCP credential set/status/rotate/delete CLI is implemented with verified writes, expected-current guarded rotation and rollback. Remaining: real OS-keyring integration, native CLI auth lifecycle, recovery/re-auth drills, threat-model review | Windows/Linux keyring integration tests, rotation/rollback/recovery fault injection, secret-leak scans |
-| P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
+| P1 | Operations | Implemented atomic cross-process heartbeat/status registry, one-second refresh, five-second freshness lease, redacted health snapshot and live `status` CLI reader. Remaining: operational soak under real USB/network/filesystem interruption and external monitoring integration | `src/portable_cli_mcp/status_registry.py`, `tests/test_status_registry.py`, `tests/test_runtime.py`; dedicated-host heartbeat expiry/recovery checks |
 | P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
 | P2 | Portability | USB filesystem, sudden removal, safe-eject and WAL compatibility | physical test matrix |
 | P2 | Release | Packaging, upgrade, rollback and clean-machine install | release artifact smoke tests |
@@ -207,3 +207,8 @@ The current batch is tracked in `docs/P0_PROPERTY_FUZZ_2026-12-22.md`. Hypothesi
 ## P0 Worker RPC soak update
 
 The current batch is tracked in `docs/P0_WORKER_RPC_SOAK_2026-12-22.md`. CI now runs a bounded six-second authenticated synthetic-worker soak with periodic health probes and request/response accounting. `tests/run_worker_rpc_soak.py` supports dedicated-host synthetic runs up to one hour. This does not close authenticated live-provider crash/restart or physical host shutdown acceptance.
+
+
+## P1 operations heartbeat update
+
+The current batch is tracked in `docs/P1_OPERATIONS_HEARTBEAT_STATUS_2026-12-22.md`. Runtime writes atomic redacted status snapshots with a one-second heartbeat and five-second lease; the status CLI reads the live cross-process registry and distinguishes fresh, stale and not-running states. Dedicated-host storage interruption and external monitoring integration remain open.

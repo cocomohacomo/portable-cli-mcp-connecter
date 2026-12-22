@@ -19,6 +19,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             second = Runtime(root)
             await first.start()
             try:
+                live = second.status()
+                self.assertTrue(live["ready"])
+                self.assertEqual(live["source"], "live_registry")
                 with self.assertRaises(InstanceAlreadyRunning):
                     await second.start()
             finally:
@@ -74,6 +77,24 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("claude", runtime._registered_workers)
             self.assertEqual(runtime._worker_generations["claude"], identity)
             await runtime.adapter_host.close()
+
+    async def test_runtime_heartbeat_updates_and_stopped_state_is_published(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Runtime(Path(tmp))
+            await runtime.start()
+            first = runtime.status()
+            self.assertTrue(first["ready"])
+            self.assertEqual(first["source"], "live_registry")
+            first_sequence = first["runtime_status"]["sequence"]
+            await asyncio.sleep(1.1)
+            second = runtime.status()
+            self.assertGreater(second["runtime_status"]["sequence"], first_sequence)
+            await runtime.stop()
+            stopped = runtime.status()
+            self.assertFalse(stopped["ready"])
+            self.assertEqual(stopped["runtime_status"]["state"], "stopped")
 
     async def test_start_recovers_uncertain_runs_and_stop_backs_up(self):
         with tempfile.TemporaryDirectory() as tmp:

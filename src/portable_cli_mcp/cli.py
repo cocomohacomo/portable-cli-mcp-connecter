@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             asyncio.run(_serve(runtime, args.host, args.port))
             return 0
-        report = runtime.health()
+        report = runtime.status() if args.command == "status" else runtime.health()
         report.update({
             "version": __version__,
             "root": str(root),
