@@ -164,10 +164,13 @@ class ACPStdioClient:
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except asyncio.CancelledError:
             cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
+            write_task = asyncio.create_task(
+                self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
+            )
             try:
-                await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
+                await asyncio.shield(write_task)
             except BaseException:
-                pass
+                await asyncio.gather(write_task, return_exceptions=True)
         except PermissionError:
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id,
