@@ -9,6 +9,7 @@ import asyncio
 import json
 import shutil
 import os
+import re
 import secrets
 import hashlib
 import tempfile
@@ -381,6 +382,44 @@ class AntigravityACPAdapter:
                 pass
         return {}
 
+    @staticmethod
+    def _approval_safe_argument(value: str) -> str:
+        if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)\\s*:", value):
+            return "[REDACTED]"
+        value = re.sub(
+            r"(?i)(--?[A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_-]*=)[^\\s]+",
+            r"\\1[REDACTED]", value,
+        )
+        value = re.sub(
+            r"(?i)(bearer\\s+)[A-Za-z0-9._~+/-]+=*",
+            r"\\1[REDACTED]", value,
+        )
+        value = re.sub(
+            r"(?i)(?:sk-ant-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,})",
+            "[REDACTED]", value,
+        )
+        return value
+
+    @classmethod
+    def _approval_safe_args(cls, args: list[str]) -> list[str]:
+        safe: list[str] = []
+        redact_next = False
+        for argument in args:
+            if redact_next:
+                safe.append("[REDACTED]")
+                redact_next = False
+                continue
+            if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)", argument) and argument.startswith("-"):
+                if "=" in argument:
+                    key = argument.split("=", 1)[0]
+                    safe.append(key + "=[REDACTED]")
+                else:
+                    safe.append(argument)
+                    redact_next = True
+                continue
+            safe.append(cls._approval_safe_argument(argument))
+        return safe
+
     async def _terminal_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         terminal_id = params.get("terminalId")
         if method == "terminal/create":
@@ -414,8 +453,14 @@ class AntigravityACPAdapter:
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1024 <= limit <= 1_048_576:
                 raise ValueError("outputByteLimit must be between 1024 and 1048576")
             approval_id = "acp-terminal-" + secrets.token_urlsafe(12)
+            args_digest = hashlib.sha256(
+                json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
             if not await self._approved(approval_id, {
-                "action": "terminal.create", "command": command, "args": args,
+                "action": "terminal.create",
+                "command": self._approval_safe_argument(command),
+                "args": self._approval_safe_args(args),
+                "args_sha256": args_digest,
                 "cwd": str(cwd), "environment_names": sorted(item["name"] for item in env_items),
             }):
                 raise PermissionError("ACP terminal creation was not approved")
