@@ -39,6 +39,7 @@ class ClaudeAgentSDKAdapter:
         model: str | None = None, max_turns: int | None = None,
         hooks: Mapping[str, Any] | None = None,
         approval_broker: Any = None, approval_timeout: float = 120.0,
+        credential_broker: Any = None,
         allowed_tools: list[str] | None = None,
         disallowed_tools: list[str] | None = None,
         mcp_servers: Mapping[str, Any] | None = None,
@@ -53,6 +54,7 @@ class ClaudeAgentSDKAdapter:
         self._hooks = dict(hooks or {})
         self._validate_hook_config(self._hooks)
         self.approval_broker = approval_broker
+        self.credential_broker = credential_broker
         if isinstance(approval_timeout, bool) or not isinstance(approval_timeout, (int, float)) or not 1 <= approval_timeout <= 3600:
             raise ValueError("approval_timeout must be between 1 and 3600 seconds")
         self.approval_timeout = float(approval_timeout)
@@ -131,8 +133,44 @@ class ClaudeAgentSDKAdapter:
                     raise ValueError("remote MCP URL must be an HTTP(S) URL without embedded credentials")
             if "command" in config and not isinstance(config.get("command"), str):
                 raise ValueError("MCP stdio command must be a string")
+            auth_ref = config.get("auth_ref")
+            if auth_ref is not None:
+                if kind not in ("http", "sse") or not isinstance(auth_ref, str) or not auth_ref:
+                    raise ValueError("auth_ref requires a remote HTTP/SSE MCP server and a non-empty reference")
+                if not all(ch.isalnum() or ch in "._-" for ch in auth_ref) or len(auth_ref) > 64:
+                    raise ValueError("MCP auth_ref must be a safe credential identifier")
+                header = config.get("auth_header", "Authorization")
+                prefix = config.get("auth_prefix", "Bearer ")
+                if (
+                    not isinstance(header, str) or not header
+                    or len(header) > 128 or any(ch in header for ch in "\\r\\n:")
+                    or not isinstance(prefix, str) or len(prefix) > 64
+                    or any(ch in prefix for ch in "\\r\\n")
+                ):
+                    raise ValueError("MCP auth header or prefix is invalid")
+            elif "auth_header" in config or "auth_prefix" in config:
+                raise ValueError("MCP auth_header and auth_prefix require auth_ref")
             result[name] = dict(config)
         return result
+
+    def _resolved_mcp_servers(self) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for name, config in self.mcp_servers.items():
+            spec = dict(config)
+            auth_ref = spec.pop("auth_ref", None)
+            header = spec.pop("auth_header", "Authorization")
+            prefix = spec.pop("auth_prefix", "Bearer ")
+            if auth_ref is not None:
+                broker = self.credential_broker
+                if broker is None:
+                    from ..security import HostCredentialBroker
+                    broker = HostCredentialBroker()
+                secret = broker.get("mcp", auth_ref)
+                if not isinstance(secret, str) or not secret:
+                    raise AdapterError(f"host credential reference is unavailable for MCP server {name!r}")
+                spec["headers"] = {header: prefix + secret}
+            resolved[name] = spec
+        return resolved
 
     async def _permission_callback(self, tool_name: str, input_data: dict[str, Any], context: Any):
         from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
@@ -199,7 +237,9 @@ class ClaudeAgentSDKAdapter:
         if self.disallowed_tools:
             options["disallowed_tools"] = self.disallowed_tools
         if self.mcp_servers:
-            options["mcp_servers"] = self.mcp_servers
+            # Resolve host-bound credentials only at connection time. Never persist
+            # credential values in portable config, worker startup JSON, or events.
+            options["mcp_servers"] = self._resolved_mcp_servers()
         # SDK >=0.2 loads ambient user/project settings when this is omitted.
         # An explicit empty list keeps a USB runtime isolated from host settings.
         options["setting_sources"] = self.setting_sources
