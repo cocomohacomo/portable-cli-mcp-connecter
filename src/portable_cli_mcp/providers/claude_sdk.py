@@ -69,11 +69,17 @@ class ClaudeAgentSDKAdapter:
         self.fallback_model = fallback_model
         if permission_mode not in (None, "default", "acceptEdits", "plan", "dontAsk", "auto"):
             raise ValueError("unsupported or unsafe permission mode")
-        if max_budget_usd is not None and (
-            isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float))
-            or not math.isfinite(float(max_budget_usd)) or max_budget_usd <= 0
-        ):
-            raise ValueError("max_budget_usd must be a finite positive number")
+        if max_budget_usd is not None:
+            try:
+                finite_budget = math.isfinite(float(max_budget_usd))
+            except (OverflowError, TypeError, ValueError):
+                finite_budget = False
+            if (
+                isinstance(max_budget_usd, bool)
+                or not isinstance(max_budget_usd, (int, float))
+                or not finite_budget or max_budget_usd <= 0
+            ):
+                raise ValueError("max_budget_usd must be a finite positive number")
         self._sdk: Any = None
         self._client: Any = None
         self._lock = asyncio.Lock()
