@@ -202,11 +202,17 @@ async def run_worker_rpc_soak(duration_seconds: float, concurrency: int) -> dict
         await proxy.detect_capabilities()
         await proxy.start()
         health_task = asyncio.create_task(health_loop())
+        workers = [asyncio.create_task(invoke_loop()) for _ in range(concurrency)]
         try:
             await asyncio.wait_for(
-                asyncio.gather(*(invoke_loop() for _ in range(concurrency))),
-                timeout=duration_seconds + 30,
+                asyncio.gather(*workers), timeout=duration_seconds + 30,
             )
+        except BaseException:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
         finally:
             stop_health.set()
             await asyncio.gather(health_task, return_exceptions=False)
