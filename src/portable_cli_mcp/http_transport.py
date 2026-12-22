@@ -305,9 +305,13 @@ class MCPStreamableHTTPServer:
 
     async def close(self) -> None:
         self._shutdown_event.set()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+        # Stop accepting new connections immediately, but defer wait_closed().
+        # asyncio.Server.wait_closed() also waits for accepted client connections
+        # to finish. Waiting here deadlocks shutdown when an active request is
+        # blocked on a provider call, because those handlers are cancelled below.
+        server = self._server
+        if server is not None:
+            server.close()
             self._server = None
         subscription_tasks = tuple(self._subscription_tasks)
         if subscription_tasks:
@@ -363,6 +367,11 @@ class MCPStreamableHTTPServer:
             await asyncio.wait_for(
                 asyncio.gather(*connection_tasks, return_exceptions=True), timeout=5.0
             )
+        # All accepted handlers have now been cancelled/closed. Only now can
+        # wait_closed() complete without waiting on handlers that shutdown itself
+        # has not yet had a chance to stop.
+        if server is not None:
+            await asyncio.wait_for(server.wait_closed(), timeout=5.0)
 
     async def publish_event(self, message: dict[str, Any], *, token: str, session_id: str) -> int:
         """Publish a JSON-RPC message to one bearer identity and its replay buffer."""
