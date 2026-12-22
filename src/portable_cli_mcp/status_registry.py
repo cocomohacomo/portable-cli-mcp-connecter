@@ -123,7 +123,7 @@ class StatusRegistry:
             if len(raw) > self.MAX_BYTES:
                 return None
             snapshot = json.loads(raw.decode("utf-8"))
-        except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
             return None
 
         if not isinstance(snapshot, dict):
@@ -138,14 +138,19 @@ class StatusRegistry:
         if isinstance(snapshot.get("sequence"), bool) or not isinstance(snapshot.get("sequence"), int) or snapshot["sequence"] < 1:
             return None
         heartbeat_at = snapshot.get("heartbeat_at")
-        if (isinstance(heartbeat_at, bool) or not isinstance(heartbeat_at, (int, float))
-                or not math.isfinite(float(heartbeat_at))):
+        if isinstance(heartbeat_at, bool) or not isinstance(heartbeat_at, (int, float)):
+            return None
+        try:
+            heartbeat_value = float(heartbeat_at)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(heartbeat_value):
             return None
         state = snapshot.get("state")
         if not isinstance(state, str) or state not in self.STATES or not isinstance(snapshot.get("health"), dict):
             return None
 
-        age = max(0.0, (time.time() if now is None else float(now)) - float(heartbeat_at))
+        age = max(0.0, (time.time() if now is None else float(now)) - heartbeat_value)
         snapshot["heartbeat_age_seconds"] = round(age, 3)
         snapshot["stale_after_seconds"] = self.stale_after_seconds
         snapshot["fresh"] = age <= self.stale_after_seconds
