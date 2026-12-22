@@ -384,15 +384,15 @@ class AntigravityACPAdapter:
 
     @staticmethod
     def _approval_safe_argument(value: str) -> str:
-        if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)\\s*:", value):
+        if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)\s*:", value):
             return "[REDACTED]"
         value = re.sub(
-            r"(?i)(--?[A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_-]*=)[^\\s]+",
-            r"\\1[REDACTED]", value,
+            r"(?i)(--?[A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_-]*=)[^\s]+",
+            r"\1[REDACTED]", value,
         )
         value = re.sub(
-            r"(?i)(bearer\\s+)[A-Za-z0-9._~+/-]+=*",
-            r"\\1[REDACTED]", value,
+            r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*",
+            r"\1[REDACTED]", value,
         )
         value = re.sub(
             r"(?i)(?:sk-ant-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,})",
