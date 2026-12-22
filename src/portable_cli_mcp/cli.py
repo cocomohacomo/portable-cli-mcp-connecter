@@ -15,6 +15,13 @@ from .config import ConfigError, discover_portable_root, initialize_layout, load
 from .runtime import Runtime
 
 
+def _prompt_secret(prompt: str) -> str:
+    """Read a secret only from an interactive terminal, with echo disabled."""
+    if not sys.stdin.isatty():
+        raise RuntimeError("credential commands require an interactive terminal; redirected input is refused")
+    return getpass.getpass(prompt)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="portable-cli-mcp")
     parser.add_argument("--root", help="Portable runtime root (defaults to PORTABLE_CLI_MCP_HOME or cwd)")
@@ -88,8 +95,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "credential-set":
                 if credentials.exists("mcp", credential_id):
                     raise ValueError("credential already exists; use credential-rotate")
-                secret = getpass.getpass("New MCP credential: ")
-                confirmation = getpass.getpass("Confirm MCP credential: ")
+                secret = _prompt_secret("New MCP credential: ")
+                confirmation = _prompt_secret("Confirm MCP credential: ")
                 if secret != confirmation:
                     raise ValueError("credential confirmation did not match")
                 credentials.set("mcp", credential_id, secret)
@@ -99,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not credentials.exists("mcp", credential_id):
                     raise ValueError("credential does not exist; use credential-set")
                 secret = getpass.getpass("New MCP credential: ")
-                confirmation = getpass.getpass("Confirm new MCP credential: ")
+                confirmation = _prompt_secret("Confirm new MCP credential: ")
                 if secret != confirmation:
                     raise ValueError("credential confirmation did not match")
                 rotated = credentials.rotate("mcp", credential_id, secret)
