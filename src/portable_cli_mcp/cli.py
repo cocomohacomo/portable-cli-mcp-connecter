@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "credential-rotate":
                 if not credentials.exists("mcp", credential_id):
                     raise ValueError("credential does not exist; use credential-set")
-                secret = getpass.getpass("New MCP credential: ")
+                secret = _prompt_secret("New MCP credential: ")
                 confirmation = _prompt_secret("Confirm new MCP credential: ")
                 if secret != confirmation:
                     raise ValueError("credential confirmation did not match")
