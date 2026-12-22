@@ -183,7 +183,8 @@ class AuthenticatedIPCServer:
                 timeout=5.0,
             )
         self._writers.clear()
-        self._client_tasks.clear()
+        # Do not clear _client_tasks here: a callback that suppressed cancellation
+        # remains tracked until its own finally block removes it.
 
 
 class AuthenticatedIPCClient:
