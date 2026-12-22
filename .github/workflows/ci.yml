@@ -89,7 +89,7 @@ jobs:
       - name: Install package
         run: python -m pip install --upgrade pip && python -m pip install -e .
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        run: python tests/run_ci.py
 
   test:
     timeout-minutes: 20
@@ -108,4 +108,4 @@ jobs:
       - name: Install package
         run: python -m pip install --upgrade pip && python -m pip install -e .
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        run: python tests/run_ci.py
