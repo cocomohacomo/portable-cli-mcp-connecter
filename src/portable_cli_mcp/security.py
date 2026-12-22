@@ -41,7 +41,8 @@ class HostCredentialBroker:
             raise SecurityError("host credential storage requires the optional keyring extra") from exc
         backend = keyring.get_keyring()
         module = type(backend).__module__
-        if not any(module.startswith(prefix) for prefix in cls._TRUSTED_BACKENDS):
+        if not any(module == prefix or module.startswith(prefix + ".")
+                   for prefix in cls._TRUSTED_BACKENDS):
             raise SecurityError("refusing non-OS or unrecognized keyring backend")
         if getattr(backend, "priority", 0) <= 0:
             raise SecurityError("no usable host OS secure credential store is available")
