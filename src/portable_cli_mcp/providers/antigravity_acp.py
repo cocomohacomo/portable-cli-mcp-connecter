@@ -12,6 +12,8 @@ import os
 import secrets
 import hashlib
 import tempfile
+import signal
+import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Awaitable, Callable
 
@@ -368,8 +370,10 @@ class AntigravityACPAdapter:
         terminal_id = params.get("terminalId")
         if method == "terminal/create":
             command, args = params.get("command"), params.get("args") or []
-            if not isinstance(command, str) or not command or not isinstance(args, list) or any(not isinstance(x, str) for x in args):
-                raise ValueError("terminal command and string args are required")
+            if not isinstance(command, str) or not command or len(command) > 4096 or not isinstance(args, list) or len(args) > 64 or any(not isinstance(x, str) or len(x) > 8192 for x in args):
+                raise ValueError("terminal command and bounded string args are required")
+            if len(self._terminals) >= 8:
+                raise ValueError("maximum concurrent ACP terminals reached")
             cwd = self._workspace_path(params.get("cwd", str(self._workspace_root)), must_exist=True)
             if not cwd.is_dir():
                 raise ValueError("terminal cwd must be a workspace directory")
@@ -396,10 +400,16 @@ class AntigravityACPAdapter:
                 "cwd": str(cwd), "environment_names": sorted(item["name"] for item in env_items),
             }):
                 raise PermissionError("ACP terminal creation was not approved")
+            creation: dict[str, Any] = {}
+            if os.name == "nt":
+                creation["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                creation["start_new_session"] = True
             process = await asyncio.create_subprocess_exec(
                 command, *args, cwd=str(cwd), env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                **creation,
             )
             terminal_id = secrets.token_urlsafe(18)
             terminal = {"process": process, "output": bytearray(), "limit": limit, "truncated": False}
@@ -413,6 +423,13 @@ class AntigravityACPAdapter:
                     if len(chunk) > remaining:
                         terminal["truncated"] = True
             terminal["drain_task"] = asyncio.create_task(drain())
+            async def watchdog():
+                try:
+                    await asyncio.sleep(300)
+                    await self._stop_terminal(terminal)
+                except asyncio.CancelledError:
+                    return
+            terminal["watchdog_task"] = asyncio.create_task(watchdog())
             return {"terminalId": terminal_id}
         if not isinstance(terminal_id, str) or terminal_id not in self._terminals:
             raise ValueError("unknown terminalId")
@@ -440,14 +457,37 @@ class AntigravityACPAdapter:
         raise ValueError("unsupported terminal method")
 
     async def _stop_terminal(self, terminal: dict[str, Any]) -> None:
+        watchdog = terminal.get("watchdog_task")
+        if watchdog is not None and watchdog is not asyncio.current_task() and not watchdog.done():
+            watchdog.cancel()
         process = terminal["process"]
         if process.returncode is None:
-            process.terminate()
             try:
+                if os.name == "nt":
+                    try:
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (OSError, ValueError):
+                        process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
                 await asyncio.wait_for(process.wait(), 2)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                if os.name == "nt":
+                    try:
+                        killer = await asyncio.create_subprocess_exec(
+                            "taskkill", "/PID", str(process.pid), "/T", "/F",
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await asyncio.wait_for(killer.wait(), 3)
+                    except (OSError, asyncio.TimeoutError):
+                        process.kill()
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if process.returncode is None:
+                    await process.wait()
         task = terminal.get("drain_task")
         if task is not None and not task.done():
             await asyncio.gather(task, return_exceptions=True)
