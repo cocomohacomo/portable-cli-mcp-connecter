@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import os
 import queue
-import socket
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-DEFAULT_PORT = 8765
+from .config import ConfigError, load_config, resolve_under_root
+from .takeover import TakeoverError, is_running, stop_running_instance
+
 # Supervisor, tunnel and database shutdown normally finish well within this.
 STOP_TIMEOUT_SECONDS = 60.0
 
@@ -25,18 +26,6 @@ def console_python() -> str:
     return str(executable)
 
 
-def free_port(preferred: int = DEFAULT_PORT) -> int:
-    """The tunnel hides the local port, so any free one will do."""
-    for port in (preferred, 0):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return probe.getsockname()[1]
-    raise OSError("no free local port")
-
-
 class ServerProcess:
     """Runs `serve` as a child that also stops when this process disappears."""
 
@@ -46,6 +35,33 @@ class ServerProcess:
         self.lines: queue.Queue[str] = queue.Queue()
         self._process: subprocess.Popen[str] | None = None
         self._stop_requested_at: float | None = None
+        self._takeover: threading.Thread | None = None
+
+    @property
+    def replacing(self) -> bool:
+        return self._takeover is not None and self._takeover.is_alive()
+
+    def another_is_running(self) -> bool:
+        try:
+            return is_running(self._data_dir())
+        except (ConfigError, OSError):
+            return False  # `serve` explains what is wrong.
+
+    def _data_dir(self) -> Path:
+        return resolve_under_root(self.root, load_config(self.root).data_dir)
+
+    def replace_other(self) -> None:
+        """Stop the other server in the background; `replacing` turns false when done."""
+        def work() -> None:
+            try:
+                clean = stop_running_instance(self._data_dir())
+                self.lines.put("前のサーバーを終了しました。" if clean else "前のサーバーを強制的に終了しました。")
+            except (TakeoverError, ConfigError, OSError) as exc:
+                self.lines.put(f"前のサーバーを終了できませんでした（{exc}）。"
+                               "起動したPowerShellの画面を閉じるか、PCを再起動してください。")
+
+        self._takeover = threading.Thread(target=work, daemon=True)
+        self._takeover.start()
 
     @property
     def running(self) -> bool:
@@ -59,9 +75,8 @@ class ServerProcess:
         if self.running:
             return
         command = [console_python(), "-m", "portable_cli_mcp.cli", "--root", str(self.root),
-                   "serve", "--stop-with-stdin", "--port", str(free_port())]
-        if self.tunnel:
-            command.append("--tunnel")
+                   "serve", "--stop-with-stdin"]
+        command += ["--tunnel"] if self.tunnel else ["--port", "0"]
         self._stop_requested_at = None
         self._process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -117,7 +132,8 @@ def describe(line: str) -> tuple[str | None, str]:
 
 
 class App:
-    COLORS = {"停止中": "#6b7280", "起動中…": "#b45309", "動作中": "#15803d", "終了中…": "#b45309", "エラー": "#b91c1c"}
+    COLORS = {"停止中": "#6b7280", "起動中…": "#b45309", "動作中": "#15803d", "終了中…": "#b45309", "切り替え中…": "#b45309",
+              "エラー": "#b91c1c"}
 
     def __init__(self, window, server: ServerProcess) -> None:
         import tkinter as tk
@@ -128,6 +144,7 @@ class App:
         self.serving = False
         self.closing = False
         self.was_running = False
+        self.replacing = False
 
         window.title("Portable CLI コネクター")
         window.minsize(460, 300)
@@ -150,7 +167,8 @@ class App:
     def show(self, text: str) -> None:
         self.status.configure(text=text, fg=self.COLORS[text])
         running = self.server.running
-        self.start_button.configure(state="disabled" if running or self.closing else "normal")
+        busy = running or self.closing or self.server.replacing
+        self.start_button.configure(state="disabled" if busy else "normal")
         self.stop_button.configure(state="normal" if running and not self.server.stopping else "disabled")
 
     def write(self, text: str) -> None:
@@ -159,8 +177,28 @@ class App:
         self.log.see("end")
         self.log.configure(state="disabled")
 
+    def confirm_replace(self) -> bool:
+        from tkinter import messagebox
+        return messagebox.askyesno(
+            "既に動いています",
+            "このUSBのサーバーが、別の画面で既に動いています。\n\n"
+            "終了して、ここから起動し直しますか？\n実行中の依頼は中断されます。",
+            parent=self.window)
+
     def start(self) -> None:
         self.serving = False
+        if self.server.another_is_running():
+            if self.confirm_replace():
+                self.write("前のサーバーを終了しています。")
+                self.replacing = True
+                self.server.replace_other()
+                self.show("切り替え中…")
+            else:
+                self.write("別の画面のサーバーをそのまま使います。")
+            return
+        self.launch()
+
+    def launch(self) -> None:
         try:
             self.server.start()
         except OSError as exc:
@@ -180,7 +218,7 @@ class App:
     def close(self) -> None:
         self.closing = True
         self.stop()
-        if not self.server.running:
+        if not self.server.running and not self.replacing:
             self.window.destroy()
 
     def drain(self) -> None:
@@ -198,6 +236,7 @@ class App:
     def poll(self) -> None:
         # Read this before draining, so the last lines of a finished run are shown.
         running = self.server.running
+        switched = self.replacing and not self.server.replacing
         self.drain()
         if self.server.kill_if_stuck():
             self.write("時間内に終了しなかったため、強制終了しました。")
@@ -210,6 +249,15 @@ class App:
             if self.closing:
                 self.window.destroy()
                 return
+        if switched:  # Last: `running` above is about the run before this launch.
+            self.replacing = False
+            if self.closing:
+                self.window.destroy()
+                return
+            if self.server.another_is_running():
+                self.show("エラー")
+            else:
+                self.launch()
         self.window.after(200, self.poll)
 
 

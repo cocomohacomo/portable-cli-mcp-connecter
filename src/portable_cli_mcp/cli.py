@@ -8,6 +8,7 @@ import getpass
 import asyncio
 import json
 import os
+import socket
 import sqlite3
 import sys
 import threading
@@ -18,6 +19,21 @@ from . import __version__
 from .config import ConfigError, discover_portable_root, initialize_layout, load_config
 from .runtime import Runtime
 from .verification import PROBES
+
+
+DEFAULT_PORT = 8765
+
+
+def free_port(preferred: int = DEFAULT_PORT) -> int:
+    """Clients only see the tunnel's URL, so behind it any free port will do."""
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return probe.getsockname()[1]
+    raise OSError("no free local port")
 
 
 def _prompt_secret(prompt: str) -> str:
@@ -46,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
     serve = commands.add_parser("serve", help="Run the authenticated MCP Streamable HTTP endpoint on loopback")
     serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--port", type=int,
+                       help=f"Local port (default {DEFAULT_PORT}; with --tunnel, any free one if that is taken)")
     serve.add_argument("--public-url", help="HTTPS origin of the tunnel (https://host); enables OAuth for Claude on the web")
     serve.add_argument("--tunnel", action="store_true",
                        help="Open the ngrok tunnel from config/runtime.json once the server is ready")
@@ -201,7 +218,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
             return 0 if changed else 2
         if args.command == "serve":
-            asyncio.run(_serve(runtime, args.host, args.port, args.public_url, use_tunnel=args.tunnel,
+            port = args.port
+            if port is None:
+                port = free_port() if args.tunnel else DEFAULT_PORT
+            asyncio.run(_serve(runtime, args.host, port, args.public_url, use_tunnel=args.tunnel,
                                stop_with_stdin=args.stop_with_stdin))
             return 0
         report = runtime.status() if args.command == "status" else runtime.health()
@@ -256,6 +276,7 @@ async def _serve(
     from .gateway import MCPGatewayService
     from .http_transport import MCPStreamableHTTPServer
     from .oauth import OAuthProvider, OAuthStore
+    from .takeover import wait_for_stop_request
     from .tunnel import NgrokTunnel
 
     # Validate the public URL and the tunnel setup before any process is started.
@@ -284,7 +305,12 @@ async def _serve(
     server = MCPStreamableHTTPServer(gateway, host=host, port=port, oauth=oauth,
                                      token_validator=lambda token: runtime.token_broker.authenticate(token)
                                      and runtime.token_broker.authorize(token, "mcp:connect"))
-    waiters: set[asyncio.Task] = {asyncio.create_task(stopped.wait())}
+
+    async def stop_on_request() -> None:
+        await wait_for_stop_request(runtime.data_dir, runtime.status_registry.instance_id)
+        stopped.set()
+
+    waiters: set[asyncio.Task] = {asyncio.create_task(stopped.wait()), asyncio.create_task(stop_on_request())}
     try:
         await server.start()
         if tunnel is not None:

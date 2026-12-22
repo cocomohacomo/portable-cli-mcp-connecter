@@ -86,7 +86,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
 
 USBを挿し、`F:\pcmc\PortableCLI.pyw` をダブルクリックして「起動」を押します。「動作中」になればClaudeから使えます。終わるときは「終了」を押し、「USBを取り外せます。」と出てからUSBを取り外します。ウィンドウを閉じても同じように終了します。
 
-ローカルのポートは空いている番号を自動で選びます。この画面は `src` のコードを直接使うため、コードの更新は `git pull` だけで済みます。`runtime.json` を変えたときは、止めてから `verify` をやり直してください。PowerShellで手順5を実行しても起動できます（終了は `Ctrl+C`）。
+別の画面でサーバーが既に動いている場合は、終了して起動し直すかを確認します。ローカルのポートは空いている番号を自動で選びます。この画面は `src` のコードを直接使うため、コードの更新は `git pull` だけで済みます。`runtime.json` を変えたときは、止めてから `verify` をやり直してください。PowerShellで手順5を実行しても起動できます（終了は `Ctrl+C`）。
 
 別のPCでは、手順1の `pip install`、手順2のトークン登録、手順4をそのPCでも行います。
 
@@ -111,7 +111,8 @@ USBを挿し、`F:\pcmc\PortableCLI.pyw` をダブルクリックして「起動
 |---|---|
 | `verified: false` で `auth_required` や `Not logged in` | そのCLIを直接起動してログインし直す |
 | Antigravityで `auth_required` が続く | `.\portable-runtime\bin\agy.exe acp --login` でログインする |
-| `Errno 10048` | 8765番ポートを別のプログラムが使用中。`serve --tunnel --port 18765` のように番号を変える |
+| `InstanceAlreadyRunning` | サーバーが別の画面で既に動いている。`PortableCLI.pyw` の「起動」を押し、確認画面で「はい」を選ぶと切り替わる |
+| `Errno 10048` | ポートを別のプログラムが使用中。`--port` を付けずに `serve --tunnel` を実行すると、空いている番号を自動で選ぶ |
 | `Invalid control character` や `Cannot read ... runtime.json` | 表示された行のJSONを直す。文字列の途中の改行や、閉じ忘れた `"` が原因のことが多い |
 | `ngrok is not signed in on this PC` | 手順2のトークン登録を行う |
 | `ERR_NGROK_334` | 同じURLを使っている別のngrokを終了する |

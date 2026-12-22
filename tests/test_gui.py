@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from portable_cli_mcp import gui
+from portable_cli_mcp import cli, gui, takeover
 from portable_cli_mcp.config import initialize_layout
+from portable_cli_mcp.instance_lock import InstanceLock
+from portable_cli_mcp.status_registry import StatusRegistry
 
 SOURCE = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -72,9 +74,47 @@ class ServerProcessTests(unittest.TestCase):
             taken.bind(("127.0.0.1", 0))
             taken.listen()
             port = taken.getsockname()[1]
-            self.assertNotEqual(gui.free_port(port), port)
+            self.assertNotEqual(cli.free_port(port), port)
         with mock.patch.object(sys, "executable", str(Path("x") / "pythonw.exe")):
             self.assertEqual(Path(gui.console_python()).name, "python.exe")
+
+    def test_a_left_over_server_is_asked_to_stop(self):
+        old = gui.ServerProcess(self.root, tunnel=False)
+        old.start()
+        self.addCleanup(old._process.kill)
+        old.lines.get(timeout=40)
+        data = self.root / "data"
+        self.assertTrue(takeover.is_running(data))
+        self.assertTrue(takeover.stop_running_instance(data))
+        self.assertEqual(gui.describe(self.run_until_exit(old)[-1])[0], "stopped")
+        self.assertEqual(len(os.listdir(self.root / "backups")), 1)
+        self.assertFalse((data / "stop-request").exists())
+
+    def test_a_server_that_ignores_requests_is_ended(self):
+        # `supervise` does not read stop requests, like versions before them.
+        old = subprocess.Popen([sys.executable, "-m", "portable_cli_mcp.cli", "--root", str(self.root), "supervise"],
+                               stdout=subprocess.PIPE)
+        self.addCleanup(old.stdout.close)
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        old.stdout.readline()
+        data = self.root / "data"
+        with mock.patch.object(takeover, "REACTION_SECONDS", 0.5), mock.patch.object(takeover, "REAP_SECONDS", 0):
+            self.assertFalse(takeover.stop_running_instance(data))
+        old.wait(10)
+        self.assertFalse(takeover.is_running(data))
+
+    def test_an_unidentified_holder_is_left_alone(self):
+        data = self.root / "data"
+        with InstanceLock(data / "runtime.lock"):
+            with self.assertRaises(takeover.TakeoverError):
+                takeover.stop_running_instance(data)
+            registry = StatusRegistry(data / "runtime-status.json")
+            registry.publish("healthy", {}, now=time.time() - 60)
+            with mock.patch.object(takeover, "REACTION_SECONDS", 0), mock.patch("os.kill") as kill:
+                with self.assertRaises(takeover.TakeoverError):
+                    takeover.stop_running_instance(data)
+            kill.assert_not_called()
 
 
 class WindowTests(unittest.TestCase):
@@ -104,8 +144,19 @@ class WindowTests(unittest.TestCase):
             app.stop_button.invoke()
             until("停止中")
             self.assertEqual(states(), ("normal", "disabled"))
-            app.start_button.invoke()
+            other = gui.ServerProcess(root, tunnel=False)
+            other.start()
+            self.addCleanup(other._process.kill)
+            other.lines.get(timeout=40)
+            with mock.patch.object(app, "confirm_replace", return_value=False):
+                app.start_button.invoke()
+            self.assertTrue(other.running)
+            self.assertEqual(app.status.cget("text"), "停止中")
+            with mock.patch.object(app, "confirm_replace", return_value=True):
+                app.start_button.invoke()
+            self.assertEqual(states(), ("disabled", "disabled"))
             until("動作中")
+            self.assertFalse(other.running)
             app.close()
             window.mainloop()  # returns once the server has stopped and the window is gone
             self.assertFalse(app.server.running)
