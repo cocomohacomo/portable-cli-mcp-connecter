@@ -159,7 +159,9 @@ class AuthenticatedIPCServer:
         for task in client_tasks:
             task.cancel()
         if client_tasks:
-            await asyncio.gather(*client_tasks, return_exceptions=True)
+            await asyncio.wait_for(
+                asyncio.gather(*client_tasks, return_exceptions=True), timeout=5.0
+            )
         if writers:
             await asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True)
         self._writers.clear()

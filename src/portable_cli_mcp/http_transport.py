@@ -303,7 +303,9 @@ class MCPStreamableHTTPServer:
                 for task in subscription_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*subscription_tasks, return_exceptions=True)
+                await asyncio.wait_for(
+                    asyncio.gather(*subscription_tasks, return_exceptions=True), timeout=1.0
+                )
         async with self._event_condition:
             self._event_condition.notify_all()
         active = tuple(self._active_calls.values())
@@ -313,14 +315,19 @@ class MCPStreamableHTTPServer:
             if not task.done():
                 task.cancel()
         if active:
-            await asyncio.gather(*(call["task"] for call in active), return_exceptions=True)
+            await asyncio.wait_for(
+                asyncio.gather(*(call["task"] for call in active), return_exceptions=True),
+                timeout=5.0,
+            )
         modern_tasks = tuple(self._modern_tasks)
         self._modern_tasks.clear()
         for task in modern_tasks:
             if not task.done():
                 task.cancel()
         if modern_tasks:
-            await asyncio.gather(*modern_tasks, return_exceptions=True)
+            await asyncio.wait_for(
+                asyncio.gather(*modern_tasks, return_exceptions=True), timeout=5.0
+            )
         self._sessions.clear()
         self._session_protocol_versions.clear()
         self._session_log_levels.clear()
@@ -336,7 +343,9 @@ class MCPStreamableHTTPServer:
         for task in connection_tasks:
             task.cancel()
         if connection_tasks:
-            await asyncio.gather(*connection_tasks, return_exceptions=True)
+            await asyncio.wait_for(
+                asyncio.gather(*connection_tasks, return_exceptions=True), timeout=5.0
+            )
 
     async def publish_event(self, message: dict[str, Any], *, token: str, session_id: str) -> int:
         """Publish a JSON-RPC message to one bearer identity and its replay buffer."""
