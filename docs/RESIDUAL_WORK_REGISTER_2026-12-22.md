@@ -230,3 +230,5 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 - ACP file reads enforce the 4 MiB cap against bytes actually read, protecting against a file growing after a preliminary metadata check.
 - Native worker option schemas now validate provider-specific types, finite timeout/budget bounds, safe setting-source names, and bounded string arrays before worker startup.
 - Remaining: run the full P1 cross-platform CI after P0 is merged, validate against installed supported Claude Agent SDK versions, test real OS keyring backends on Windows/macOS/Linux, and perform authenticated live Claude/Antigravity integration tests.
+
+- HostCredentialBroker now accepts only exact trusted OS-keyring backend module names or their submodules; lookalike module prefixes such as `keyring.backends.WindowsEvil` are rejected. Added a regression test for the prefix-confusion case.
