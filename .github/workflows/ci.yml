@@ -77,7 +77,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     runs-on: macos-latest
