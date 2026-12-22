@@ -23,6 +23,23 @@ class MCPHTTPError(RuntimeError):
     pass
 
 
+_MCP_LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
+
+
+def _log_level_allows(configured_level: str | None, notification: dict[str, Any]) -> bool:
+    if notification.get("method") != "notifications/message":
+        return True
+    if configured_level not in _MCP_LOG_LEVELS:
+        return False
+    params = notification.get("params")
+    if not isinstance(params, dict):
+        return False
+    message_level = params.get("level")
+    if message_level not in _MCP_LOG_LEVELS:
+        return False
+    return _MCP_LOG_LEVELS.index(message_level) >= _MCP_LOG_LEVELS.index(configured_level)
+
+
 def _accepts_media_type(header: str, media_type: str) -> bool:
     for item in header.split(","):
         parts = [part.strip() for part in item.split(";")]
@@ -1213,6 +1230,8 @@ class MCPStreamableHTTPServer:
                 if not isinstance(stream_requested, bool):
                     raise ValueError("_meta.portable-cli-mcp.stream must be a boolean")
                 async def publish_to_session(notification: dict[str, Any]) -> None:
+                    if not _log_level_allows(legacy_log_level or None, notification):
+                        return
                     await self.publish_event(
                         notification, token=token, session_id=session or ""
                     )
