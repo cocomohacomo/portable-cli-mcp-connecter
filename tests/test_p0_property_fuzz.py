@@ -85,7 +85,7 @@ class PropertyBasedSchemaFuzzTests(unittest.TestCase):
         )
 
     @settings(max_examples=250, derandomize=True, deadline=None)
-    @given(key=st.text(min_size=1, max_size=40), left=st.integers(), right=st.integers())
+    @given(key=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=1, max_size=40), left=st.integers(min_value=-(10**100), max_value=10**100), right=st.integers(min_value=-(10**100), max_value=10**100))
     def test_duplicate_members_at_arbitrary_nested_keys_are_rejected(self, key, left, right):
         encoded_key = json.dumps(key, ensure_ascii=False).encode("utf-8")
         payload = (b'{"outer":{' + encoded_key + b":" + str(left).encode("ascii")
