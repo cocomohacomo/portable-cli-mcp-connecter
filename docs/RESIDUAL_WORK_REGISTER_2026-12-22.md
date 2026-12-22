@@ -85,8 +85,8 @@ The modern profile is implemented and is undergoing official conformance validat
 | P0-1 | Windows process lifecycle | [implemented; CI pending] CREATE_SUSPENDED + Job assignment + primary-thread resume; kill-on-close descendant-tree regression and abrupt Guardian-termination child/descendant fault-injection tests added. Remaining: Windows CI acceptance | Windows matrix plus descendant-tree and abrupt Guardian-termination fault injection |
 | P0-2 | MCP Streamable HTTP | [implemented; targeted official conformance CI pending] 2026-07-28 stateless POST with server/discover, subscriptions/listen, tool calls, request-scoped SSE, progress/log notifications, input_required results, Base64 Mcp-Name and schema-declared Mcp-Param validation; 2025-03-26/06-18/11-25 stateful compatibility with version-bound sessions, GET SSE replay, DELETE, logging and cancellation. Remaining: final 2025 SSE multi-stream run and full JSON-RPC/schema edge matrix; resources/prompts/sampling/elicitation server capabilities remain outside this tools-focused gateway | Official targeted MCP scenarios plus transport regression tests |
 | P0-3 | Worker RPC | [implemented; CI pending] bounded pull queues, active-poll lease renewal, abandoned stream expiry, idempotent slot release, concurrent terminal/close/expiry tests, finite timeout and absolute deadline enforcement, worker stdin-EOF shutdown, in-flight IPC handler cancellation, bounded shutdown waits and active stream cleanup | deterministic race tests, worker EOF shutdown and IPC cancellation tests |
-| P1 | Claude | Complete SDK permission callbacks, hooks, tools, MCP controls, and full session-store/subagent coverage | SDK fake + authenticated live CLI tests |
-| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods | ACP conformance fixture tests |
+| P1 | Claude | [partial implementation] Durable SDK permission callback, public session controls, MCP status/toggle/reconnect, declarative PreToolUse deny hooks and safe non-secret MCP config are implemented. Remaining: full hook event surface, custom tool registration/lifecycle, host credential injection for authenticated MCP, SDK-version compatibility matrix, live authenticated CLI tests and behavior-based capability promotion | Fake SDK tests + authenticated live CLI tests + SDK version matrix |
+| P1 | Antigravity | [partial implementation] Workspace-confined read/write, approval-gated writes and terminal process lifecycle, permission option mapping, form elicitation via structured approval, request cancellation and negotiated session operations implemented. Remaining: URL elicitation, ACP session/update translation coverage, cancellation race matrix, provider-version conformance and live authenticated CLI tests | ACP fixture tests + live CLI protocol verification |
 | P1 | Security | Credential lifecycle, rotation, revocation, backup and recovery | threat-model and recovery tests |
 | P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
 | P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
@@ -188,3 +188,32 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 - bypassPermissions is rejected. MCP credentials in worker configuration (env, headers, tokens, API keys, passwords, or URL userinfo) are rejected; authenticated MCP server credential injection remains gated on a host-bound credential provider.
 - Added fake-SDK tests for durable allow/deny decisions, fail-closed behavior, dynamic controls, unsafe permission mode rejection, and credential rejection.
 - Remaining: SDK-version compatibility checks, complete hook event coverage, MCP server credential broker integration, native tool/custom-tool registration lifecycle, live Claude CLI authenticated integration tests, and behavioral capability promotion. No capability is marked AVAILABLE by configuration alone.
+
+
+## P1 native adapter parity batch (implementation started; CI validation pending)
+
+### Claude Agent SDK
+
+- The worker receives the same shared ApprovalBroker database as the Antigravity adapter. SDK can-use-tool requests are durably queued with provider/request correlation, redacted details, bounded timeout, and fail-closed deny on timeout, missing broker, or explicit denial.
+- SDK options now cover allowed/disallowed tools, MCP server declarations, settings sources, system prompt, extra directories, max budget, fallback model, and existing cwd/model/max-turns/permission mode.
+- Authenticated MCP headers, arbitrary environment injection, embedded URL userinfo, and secret-like fields are rejected in portable worker configuration. A host-bound Credential Broker is required before secret-bearing MCP server configs can be enabled.
+- Declarative PreToolUse deny hooks are supported. Arbitrary Python callbacks are not deserialized from JSON. Full lifecycle hook event coverage and native custom-tool registration remain open.
+- Added public SDK client operations for live permission-mode and model changes, context usage, file rewind, background task stop, MCP server status, enable/disable, and reconnect.
+- The dangerous bypassPermissions mode is rejected at adapter construction and runtime mode changes.
+- Added fake SDK tests for approval allow/deny, fail-closed behavior, client controls, unsafe modes, and credential-bearing config rejection.
+
+### Antigravity ACP client services
+
+- ACP initialize now advertises the implemented filesystem and terminal client capabilities.
+- fs/read_text_file is confined to the configured workspace and bounded to 4 MiB. fs/write_text_file is workspace-confined, bounded to 2 MiB, requires explicit durable approval, and uses temporary-file replacement.
+- terminal/create uses argv-based process creation without a shell, requires explicit approval, confines cwd to the workspace, filters inherited environment to a small host-safe allowlist, rejects secret-like env names and protected variable overrides, and caps captured output at 1 MiB.
+- terminal/output, wait_for_exit, kill, and release are implemented. Commands are bounded to a 300-second wait; the Worker process Job Object/Guardian boundary owns descendant cleanup.
+- session/request_permission is mapped to ACP one-shot allow/reject options. Form elicitation can return structured content supplied through approval-decide --decision-json after basic schema validation; URL elicitation remains declined.
+- ACP $/cancel_request now cancels the corresponding pending client-side request and returns the protocol-specific cancelled response. Session prompt cancellation remains outcome-unknown because ACP notification delivery is not a completion acknowledgement.
+- Added fake ACP tests for workspace escape protection, approved writes, terminal lifecycle, secret environment rejection, permission decisions, form elicitation, and cancellation.
+
+### Current acceptance boundary
+
+- The implementation is protocol/fake-provider tested only. No real Claude account, Antigravity account, live CLI credentials, or hardware USB filesystem was used.
+- Capability manifests remain UNKNOWN. No SDK import, ACP initialize, configuration, or fake test alone promotes a capability to AVAILABLE.
+- PR #4 P0 merge gate is still separate. P1 work is staged on PR #5, based on the P0 branch; do not merge P1 until P0 is merged and the current P1 head has a fully green cross-platform matrix.

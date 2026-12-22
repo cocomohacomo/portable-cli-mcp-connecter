@@ -98,6 +98,12 @@ CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで�
 - 本リポジトリの初期段階はMCPサーバとして完成していません。
 
 
+## Native adapter parity progress
+
+Claude Agent SDK now routes permission callbacks through the durable approval queue and exposes public session controls plus MCP server status/toggle/reconnect. Declarative PreToolUse deny rules are supported; arbitrary Python callbacks and secret-bearing MCP configuration are not accepted.
+
+Antigravity ACP now handles workspace-confined file reads/writes, approval-gated terminal processes, permission decisions, form elicitation, and pending request cancellation. File writes and terminal execution require an operator decision. Form elicitation can be answered with `approval-decide --decision-json`; URL elicitation is declined. These are partial parity increments, not a claim that every CLI/TUI feature is exposed. Capabilities remain UNKNOWN until behaviorally verified. See [Native Adapter Stage](docs/NATIVE_ADAPTERS_STAGE_v0.1.md) and [Residual Work Register](docs/RESIDUAL_WORK_REGISTER_2026-12-22.md).
+
 ## Security and local MCP endpoint
 
 The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. Native provider stream selection is explicit and has a regression fix ensuring the stream branch is reachable only when the namespaced stream extension and progress token are both present. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` enables MCP progress notifications while preserving the normal invoke/result path. To explicitly select the provider's native stream path, also set the extension `_meta.portable-cli-mcp.stream: true`; persisted provider events and progress notifications are then forwarded to that session's GET stream. Token revocation and session deletion terminate open SSE streams. MCP `notifications/cancelled` requests are correlated to active tool calls and forwarded to the provider; unconfirmed cancellation is recorded as UNKNOWN. A raw HTTP disconnect is not treated as cancellation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only; tunnel lifecycle and remote exposure remain disabled.
