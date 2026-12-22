@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -59,6 +60,11 @@ class RuntimeConfig:
             raise ConfigError("adapters must be an object")
         if not isinstance(self.workers, dict):
             raise ConfigError("workers must be an object")
+        def finite_number(value: Any) -> bool:
+            try:
+                return math.isfinite(float(value))
+            except (OverflowError, TypeError, ValueError):
+                return False
         for provider, spec in self.workers.items():
             if provider not in {"claude", "antigravity"}:
                 raise ConfigError(f"unsupported worker provider: {provider}")
@@ -68,7 +74,12 @@ class RuntimeConfig:
             if not isinstance(options, dict):
                 raise ConfigError(f"worker {provider!r} options must be an object")
             allowed_options = {
-                "claude": {"cwd", "permission_mode", "model", "max_turns", "hooks"},
+                "claude": {
+                    "cwd", "permission_mode", "model", "max_turns", "hooks",
+                    "approval_timeout", "allowed_tools", "disallowed_tools",
+                    "mcp_servers", "setting_sources", "system_prompt", "add_dirs",
+                    "max_budget_usd", "fallback_model",
+                },
                 "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
             }[provider]
             unknown_options = set(options) - allowed_options
@@ -90,6 +101,64 @@ class RuntimeConfig:
                     for item in value:
                         reject_secret_fields(item)
             reject_secret_fields(options)
+            if provider == "claude":
+                for key in ("cwd", "model", "system_prompt", "fallback_model"):
+                    if key in options and options[key] is not None and not isinstance(options[key], str):
+                        raise ConfigError(f"Claude {key} must be a string")
+                if "max_turns" in options and (
+                    isinstance(options["max_turns"], bool) or
+                    not isinstance(options["max_turns"], int) or options["max_turns"] < 1
+                ):
+                    raise ConfigError("Claude max_turns must be a positive integer")
+                for key in ("allowed_tools", "disallowed_tools", "setting_sources", "add_dirs"):
+                    if key in options and (
+                        not isinstance(options[key], list) or
+                        any(not isinstance(item, str) or not item.strip() for item in options[key])
+                    ):
+                        raise ConfigError(f"Claude {key} must be an array of non-empty strings")
+                if "setting_sources" in options and any(
+                    item not in {"user", "project", "local"} for item in options["setting_sources"]
+                ):
+                    raise ConfigError("Claude setting_sources may contain only user, project, or local")
+                if "hooks" in options and not isinstance(options["hooks"], dict):
+                    raise ConfigError("Claude hooks must be an object")
+                if "mcp_servers" in options and not isinstance(options["mcp_servers"], dict):
+                    raise ConfigError("Claude mcp_servers must be an object")
+                if "approval_timeout" in options and (
+                    isinstance(options["approval_timeout"], bool) or
+                    not isinstance(options["approval_timeout"], (int, float)) or
+                    not 1 <= options["approval_timeout"] <= 3600 or
+                    not finite_number(options["approval_timeout"])
+                ):
+                    raise ConfigError("Claude approval_timeout must be between 1 and 3600 seconds")
+                if "max_budget_usd" in options and (
+                    isinstance(options["max_budget_usd"], bool) or
+                    not isinstance(options["max_budget_usd"], (int, float)) or
+                    options["max_budget_usd"] <= 0 or
+                    not finite_number(options["max_budget_usd"])
+                ):
+                    raise ConfigError("Claude max_budget_usd must be finite and positive")
+            else:
+                if "command" in options and (
+                    not isinstance(options["command"], str) or not options["command"].strip()
+                    or "\\x00" in options["command"]
+                ):
+                    raise ConfigError("Antigravity command must be a non-empty executable string")
+                if "args" in options and (
+                    not isinstance(options["args"], list) or
+                    any(not isinstance(item, str) or "\\x00" in item for item in options["args"])
+                ):
+                    raise ConfigError("Antigravity args must be an array of strings without NUL bytes")
+                if "workspace" in options and not isinstance(options["workspace"], str):
+                    raise ConfigError("Antigravity workspace must be a string")
+                for key, minimum, maximum in (("request_timeout", 0.1, 3600), ("approval_timeout", 1, 3600)):
+                    if key in options and (
+                        isinstance(options[key], bool) or
+                        not isinstance(options[key], (int, float)) or
+                        not minimum <= options[key] <= maximum or
+                        not finite_number(options[key])
+                    ):
+                        raise ConfigError(f"Antigravity {key} is outside the supported range")
         for name, argv in self.adapters.items():
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("adapter names must be non-empty strings")

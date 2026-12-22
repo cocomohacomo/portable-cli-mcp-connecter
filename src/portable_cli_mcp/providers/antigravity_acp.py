@@ -8,6 +8,14 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import os
+import re
+import secrets
+import hashlib
+import tempfile
+import signal
+import subprocess
+from pathlib import Path
 from typing import Any, Mapping, Awaitable, Callable
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
@@ -29,6 +37,8 @@ class ACPStdioClient:
         self.request_timeout = request_timeout
         self.request_handler = request_handler
         self._server_request_tasks: set[asyncio.Task] = set()
+        self._server_request_tasks_by_id: dict[Any, asyncio.Task] = {}
+        self._server_request_methods: dict[Any, str] = {}
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -53,7 +63,7 @@ class ACPStdioClient:
             response = await self.request("initialize", {
                 "protocolVersion": 1,
                 "clientInfo": {"name": "portable-cli-mcp-connecter", "version": "0.1.0"},
-                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
+                "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}, "terminal": True},
             })
             self.server_info = dict(response.get("agentInfo") or {})
             self.agent_capabilities = dict(response.get("agentCapabilities") or {})
@@ -111,7 +121,15 @@ class ACPStdioClient:
                     if "id" in message:
                         task = asyncio.create_task(self._answer_server_request(message))
                         self._server_request_tasks.add(task)
-                        task.add_done_callback(self._server_request_tasks.discard)
+                        self._server_request_tasks_by_id[message["id"]] = task
+                        self._server_request_methods[message["id"]] = str(message.get("method", ""))
+                        task.add_done_callback(
+                            lambda done, request_id=message["id"]: self._server_request_done(request_id, done)
+                        )
+                        continue
+                    if message.get("method") == "$/cancel_request":
+                        request_id = (message.get("params") or {}).get("requestId")
+                        await self._cancel_server_request(request_id)
                         continue
                     try:
                         self._notifications.put_nowait(message)
@@ -128,19 +146,58 @@ class ACPStdioClient:
                 if not future.done():
                     future.set_exception(ACPProtocolError("ACP process closed"))
 
+    async def _cancel_server_request(self, request_id: Any) -> bool:
+        pending = self._server_request_tasks_by_id.get(request_id)
+        if pending is None or pending.done():
+            return False
+        method = self._server_request_methods.get(request_id, "")
+        pending.cancel()
+        cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
+        try:
+            await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
+        except Exception:
+            return False
+        return True
+
+    def _server_request_done(self, request_id: Any, task: asyncio.Task) -> None:
+        self._server_request_tasks.discard(task)
+        if self._server_request_tasks_by_id.get(request_id) is task:
+            self._server_request_tasks_by_id.pop(request_id, None)
+            self._server_request_methods.pop(request_id, None)
+
     async def _answer_server_request(self, message: dict[str, Any]) -> None:
         request_id = message.get("id")
+        method = str(message.get("method", ""))
         try:
             if self.request_handler is None:
                 result = {"outcome": "cancelled"}
             else:
-                result = await self.request_handler(str(message.get("method", "")),
-                                                    dict(message.get("params") or {}))
+                result = await self.request_handler(method, dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
-        except BaseException:
+        except asyncio.CancelledError:
+            raise
+        except NotImplementedError:
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id,
-                                   "result": {"outcome": "cancelled"}})
+                                   "error": {"code": -32601, "message": "Unsupported ACP client method"}})
+            except BaseException:
+                pass
+        except PermissionError:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32001, "message": "Client-side operation was not approved"}})
+            except BaseException:
+                pass
+        except (ValueError, TypeError, FileNotFoundError):
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32602, "message": "Invalid client request parameters"}})
+            except BaseException:
+                pass
+        except Exception:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32603, "message": "Client-side operation failed"}})
             except BaseException:
                 pass
 
@@ -180,7 +237,7 @@ class ACPStdioClient:
 
 class AntigravityACPAdapter:
     provider_id = "antigravity"
-    adapter_version = "0.1.0"
+    adapter_version = "0.2.0"
 
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
@@ -197,6 +254,9 @@ class AntigravityACPAdapter:
         self._started = False
         self._version = "unknown"
         self._agent_capabilities: dict[str, Any] = {}
+        self._terminals: dict[str, dict[str, Any]] = {}
+        self._active_prompt_tasks: dict[str, asyncio.Task] = {}
+        self._workspace_root = Path(workspace).expanduser().resolve()
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         caps = tuple(Capability(
@@ -211,8 +271,10 @@ class AntigravityACPAdapter:
             ("session.fork", "Fork session"), ("session.delete", "Delete session"),
             ("session.set_title", "Rename session"), ("session.cancel", "Cancel turn"),
             ("session.set_mode", "Set execution mode"), ("session.set_model", "Set model"),
-            ("permission.request", "Native permission requests"), ("files.diff", "File diffs"),
-            ("elicitation", "Interactive questions"), ("hooks", "Lifecycle hooks"),
+            ("permission.request", "Native permission requests"), ("files.read", "Workspace file reads"),
+            ("files.write", "Approved workspace file writes"), ("terminal.create", "Approved terminal execution"),
+            ("terminal.output", "Terminal output"), ("terminal.cancel", "Terminate terminal process"),
+            ("elicitation", "Form-based interactive questions"), ("hooks", "Lifecycle hooks"),
         ))
         return ProviderCapabilities(self.provider_id, self._version, self.adapter_version,
                                     "acp-stdio", caps, diagnostics=("live ACP handshake required",))
@@ -233,19 +295,348 @@ class AntigravityACPAdapter:
             return False
         return capability in session_caps and session_caps[capability] is not False
 
-    async def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _workspace_path(self, value: Any, *, must_exist: bool) -> Path:
+        if not isinstance(value, str) or not value:
+            raise ValueError("path must be a non-empty string")
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = self._workspace_root / candidate
+        try:
+            resolved = candidate.resolve(strict=must_exist)
+        except OSError as exc:
+            raise ValueError("ACP path could not be resolved") from exc
+        try:
+            resolved.relative_to(self._workspace_root)
+        except ValueError as exc:
+            raise ValueError("ACP file path escapes the configured workspace") from exc
+        if candidate.is_symlink():
+            raise ValueError("symbolic-link targets are not accepted for ACP file operations")
+        return resolved
+
+    async def _approved(self, request_id: str, details: dict[str, Any]) -> bool:
         if self.approval_broker is None:
-            return {"outcome": "cancelled"}
-        decision = await self.approval_broker.request(
-            "antigravity", str(params.get("sessionId") or "unknown"),
-            {"method": method, "params": params}, timeout=self.approval_timeout,
+            return False
+        try:
+            decision = await self.approval_broker.request(
+                "antigravity", request_id, details, timeout=self.approval_timeout,
+            )
+        except Exception:
+            return False
+        return decision.get("allow") is True
+
+    async def _read_text_file(self, params: dict[str, Any]) -> dict[str, Any]:
+        path = self._workspace_path(params.get("path"), must_exist=True)
+        if not path.is_file():
+            raise ValueError("ACP read target must be a regular file")
+        def read_bounded() -> str:
+            with path.open("rb") as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("ACP read target exceeds the 4 MiB limit")
+            return raw.decode("utf-8")
+        # Bound the actual read, not only a racy pre-read stat() result.
+        content = await asyncio.to_thread(read_bounded)
+        line = params.get("line")
+        limit = params.get("limit")
+        if line is not None:
+            if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+                raise ValueError("line must be a positive integer")
+            lines = content.splitlines(keepends=True)
+            start = line - 1
+            if start >= len(lines):
+                content = ""
+            else:
+                count = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 1
+                content = "".join(lines[start:start + count])
+        elif limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+            content = "".join(content.splitlines(keepends=True)[:limit])
+        return {"content": content}
+
+    async def _write_text_file(self, params: dict[str, Any]) -> dict[str, Any]:
+        path = self._workspace_path(params.get("path"), must_exist=False)
+        content = params.get("content")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("ACP write content must be text no larger than 2 MiB")
+        if not path.parent.is_dir():
+            raise ValueError("ACP write parent directory must already exist")
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        approval_id = "acp-write-" + secrets.token_urlsafe(12)
+        if not await self._approved(approval_id, {
+            "action": "filesystem.write", "path": str(path),
+            "bytes": len(content.encode("utf-8")), "sha256": digest,
+        }):
+            raise PermissionError("ACP filesystem write was not approved")
+        fd, temporary = tempfile.mkstemp(prefix=".pcmc-", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        return {}
+
+    @staticmethod
+    def _approval_safe_argument(value: str) -> str:
+        if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)\s*:", value):
+            return "[REDACTED]"
+        value = re.sub(
+            r"(?i)(--?[A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key|authorization|credential)[A-Za-z0-9_-]*=)[^\s]+",
+            r"\1[REDACTED]", value,
         )
-        options = params.get("options") or []
-        desired = "allow_once" if decision.get("allow") else "reject_once"
-        selected = next((item for item in options if item.get("kind") == desired), None)
-        if selected is None:
-            return {"outcome": "cancelled"}
-        return {"outcome": "selected", "optionId": selected.get("optionId")}
+        value = re.sub(
+            r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*",
+            r"\1[REDACTED]", value,
+        )
+        value = re.sub(
+            r"(?i)(?:sk-ant-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,})",
+            "[REDACTED]", value,
+        )
+        return value
+
+    @classmethod
+    def _approval_safe_args(cls, args: list[str]) -> list[str]:
+        safe: list[str] = []
+        redact_next = False
+        for argument in args:
+            if redact_next:
+                safe.append("[REDACTED]")
+                redact_next = False
+                continue
+            if re.search(r"(?i)(token|secret|password|api[_-]?key|authorization|credential)", argument) and argument.startswith("-"):
+                if "=" in argument:
+                    key = argument.split("=", 1)[0]
+                    safe.append(key + "=[REDACTED]")
+                else:
+                    safe.append(argument)
+                    redact_next = True
+                continue
+            safe.append(cls._approval_safe_argument(argument))
+        return safe
+
+    async def _terminal_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        terminal_id = params.get("terminalId")
+        if method == "terminal/create":
+            command, args = params.get("command"), params.get("args") or []
+            if not isinstance(command, str) or not command or len(command) > 4096 or not isinstance(args, list) or len(args) > 64 or any(not isinstance(x, str) or len(x) > 8192 for x in args):
+                raise ValueError("terminal command and bounded string args are required")
+            if len(self._terminals) >= 8:
+                raise ValueError("maximum concurrent ACP terminals reached")
+            cwd = self._workspace_path(params.get("cwd", str(self._workspace_root)), must_exist=True)
+            if not cwd.is_dir():
+                raise ValueError("terminal cwd must be a workspace directory")
+            env_items = params.get("env") or []
+            if not isinstance(env_items, list) or len(env_items) > 64:
+                raise ValueError("terminal env must be a list of at most 64 variables")
+            env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "TMP", "TEMP", "LANG", "LC_ALL", "TERM") if key in os.environ}
+            for item in env_items:
+                if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("value"), str):
+                    raise ValueError("terminal env entries require name and value strings")
+                name = item["name"]
+                upper = name.upper()
+                if (
+                    len(name) > 128 or len(item["value"]) > 8192
+                    or not name.replace("_", "").isalnum()
+                    or any(part in upper for part in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "CREDENTIAL"))
+                ):
+                    raise ValueError("terminal env variable name or value is unsafe or oversized")
+                if upper in {"PATH", "SYSTEMROOT", "WINDIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"}:
+                    raise ValueError("terminal env cannot override protected variables")
+                env[name] = item["value"]
+            limit = params.get("outputByteLimit", 65536)
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1024 <= limit <= 1_048_576:
+                raise ValueError("outputByteLimit must be between 1024 and 1048576")
+            approval_id = "acp-terminal-" + secrets.token_urlsafe(12)
+            args_digest = hashlib.sha256(
+                json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if not await self._approved(approval_id, {
+                "action": "terminal.create",
+                "command": self._approval_safe_argument(command),
+                "args": self._approval_safe_args(args),
+                "args_sha256": args_digest,
+                "cwd": str(cwd), "environment_names": sorted(item["name"] for item in env_items),
+            }):
+                raise PermissionError("ACP terminal creation was not approved")
+            creation: dict[str, Any] = {}
+            if os.name == "nt":
+                creation["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                creation["start_new_session"] = True
+            process = await asyncio.create_subprocess_exec(
+                command, *args, cwd=str(cwd), env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                **creation,
+            )
+            terminal_id = secrets.token_urlsafe(18)
+            terminal = {"process": process, "output": bytearray(), "limit": limit, "truncated": False}
+            self._terminals[terminal_id] = terminal
+            async def drain():
+                assert process.stdout is not None
+                while chunk := await process.stdout.read(8192):
+                    remaining = limit - len(terminal["output"])
+                    if remaining > 0:
+                        terminal["output"].extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        terminal["truncated"] = True
+            terminal["drain_task"] = asyncio.create_task(drain())
+            async def watchdog():
+                try:
+                    await asyncio.sleep(300)
+                    await self._stop_terminal(terminal)
+                except asyncio.CancelledError:
+                    return
+            terminal["watchdog_task"] = asyncio.create_task(watchdog())
+            return {"terminalId": terminal_id}
+        if not isinstance(terminal_id, str) or terminal_id not in self._terminals:
+            raise ValueError("unknown terminalId")
+        terminal = self._terminals[terminal_id]
+        process = terminal["process"]
+        if method == "terminal/output":
+            return {"output": bytes(terminal["output"]).decode("utf-8", errors="replace"),
+                    "truncated": terminal["truncated"],
+                    "exitStatus": ({"exitCode": process.returncode} if process.returncode is not None else None)}
+        if method == "terminal/wait_for_exit":
+            try:
+                await asyncio.wait_for(process.wait(), 300)
+            except asyncio.TimeoutError:
+                await self._stop_terminal(terminal)
+                raise TimeoutError("terminal command exceeded 300 seconds")
+            await terminal["drain_task"]
+            return {"exitCode": process.returncode}
+        if method == "terminal/kill":
+            await self._stop_terminal(terminal)
+            return {}
+        if method == "terminal/release":
+            await self._stop_terminal(terminal)
+            self._terminals.pop(terminal_id, None)
+            return {}
+        raise ValueError("unsupported terminal method")
+
+    async def _stop_terminal(self, terminal: dict[str, Any]) -> None:
+        watchdog = terminal.get("watchdog_task")
+        if watchdog is not None and watchdog is not asyncio.current_task() and not watchdog.done():
+            watchdog.cancel()
+        process = terminal["process"]
+        if process.returncode is None:
+            try:
+                if os.name == "nt":
+                    try:
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (OSError, ValueError):
+                        process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
+                await asyncio.wait_for(process.wait(), 2)
+            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                if os.name == "nt":
+                    try:
+                        killer = await asyncio.create_subprocess_exec(
+                            "taskkill", "/PID", str(process.pid), "/T", "/F",
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await asyncio.wait_for(killer.wait(), 3)
+                    except (OSError, asyncio.TimeoutError):
+                        process.kill()
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if process.returncode is None:
+                    await process.wait()
+        task = terminal.get("drain_task")
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _handle_server_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "fs/read_text_file":
+            return await self._read_text_file(params)
+        if method == "fs/write_text_file":
+            return await self._write_text_file(params)
+        if method.startswith("terminal/"):
+            if method not in {"terminal/create", "terminal/output", "terminal/wait_for_exit", "terminal/kill", "terminal/release"}:
+                raise NotImplementedError(method)
+            return await self._terminal_request(method, params)
+        if method == "session/request_permission":
+            if self.approval_broker is None:
+                return {"outcome": "cancelled"}
+            options = params.get("options") or []
+            if not isinstance(options, list) or not options:
+                return {"outcome": "cancelled"}
+            request_id = "acp-permission-" + secrets.token_urlsafe(12)
+            decision = await self.approval_broker.request(
+                "antigravity", request_id,
+                {"method": method, "session_id": params.get("sessionId"),
+                 "title": params.get("title"), "description": params.get("description"),
+                 "subject": params.get("subject"), "options": options},
+                timeout=self.approval_timeout,
+            )
+            desired = "allow_once" if decision.get("allow") else "reject_once"
+            selected = next((item for item in options if item.get("kind") == desired), None)
+            if selected is None:
+                return {"outcome": "cancelled"}
+            return {"outcome": "selected", "optionId": selected.get("optionId")}
+        if method == "elicitation/create":
+            if params.get("mode") != "form" or self.approval_broker is None:
+                return {"action": "decline"}
+            request_id = "acp-elicitation-" + secrets.token_urlsafe(12)
+            try:
+                decision = await self.approval_broker.request(
+                    "antigravity", request_id,
+                    {"action": "elicitation", "message": params.get("message"),
+                     "requested_schema": params.get("requestedSchema")},
+                    timeout=self.approval_timeout,
+                )
+            except Exception:
+                return {"action": "decline"}
+            content = decision.get("content")
+            if decision.get("allow") is not True or not self._valid_form_content(
+                params.get("requestedSchema"), content
+            ):
+                return {"action": "decline"}
+            return {"action": "accept", "content": content}
+        raise NotImplementedError(method)
+
+    @staticmethod
+    def _valid_form_content(schema: Any, content: Any) -> bool:
+        if not isinstance(schema, dict) or not isinstance(content, dict):
+            return False
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if not isinstance(properties, dict) or not isinstance(required, list):
+            return False
+        if any(key not in content for key in required):
+            return False
+        if schema.get("additionalProperties") is False and any(key not in properties for key in content):
+            return False
+        for key, value in content.items():
+            spec = properties.get(key)
+            if not isinstance(spec, dict):
+                continue
+            kind = spec.get("type")
+            if kind == "string" and not isinstance(value, str):
+                return False
+            if kind == "boolean" and not isinstance(value, bool):
+                return False
+            if kind == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+                return False
+            if kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                return False
+            if kind == "array" and not isinstance(value, list):
+                return False
+            if kind == "object" and not isinstance(value, dict):
+                return False
+            if "enum" in spec and value not in spec["enum"]:
+                return False
+        return True
 
     async def _dispatch_notifications(self) -> None:
         assert self.client is not None
@@ -275,8 +666,14 @@ class AntigravityACPAdapter:
             workspace_uri = request.payload.get("cwd", self.workspace)
             if not isinstance(workspace_uri, str):
                 raise ValueError("cwd must be a string")
-            from pathlib import Path
-            cwd = str(Path(workspace_uri).expanduser().resolve())
+            # A session's cwd grants the ACP agent its effective workspace.
+            # Apply the same confinement policy as filesystem and terminal
+            # operations; resolving a path alone would allow arbitrary host
+            # directories to be handed to the provider.
+            cwd_path = self._workspace_path(workspace_uri, must_exist=True)
+            if not cwd_path.is_dir():
+                raise ValueError("ACP session cwd must be a workspace directory")
+            cwd = str(cwd_path)
             result = await client.request("session/new", {"cwd": cwd, "mcpServers": []})
             session_id = result.get("sessionId")
             if not isinstance(session_id, str):
@@ -402,6 +799,7 @@ class AntigravityACPAdapter:
                 "sessionId": session_id, "prompt": [{"type": "text", "text": prompt}],
             })
         task = asyncio.create_task(run_prompt())
+        self._active_prompt_tasks[request.request_id] = task
         try:
             while not task.done():
                 try:
@@ -424,6 +822,7 @@ class AntigravityACPAdapter:
                     queue.task_done()
             yield await emit("session.completed", {"session_id": session_id})
         finally:
+            self._active_prompt_tasks.pop(request.request_id, None)
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -434,6 +833,10 @@ class AntigravityACPAdapter:
         if session_id is None or self.client is None:
             return False
         await self.client.notify("session/cancel", {"sessionId": session_id})
+        task = self._active_prompt_tasks.get(request_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         return False
 
     async def health(self) -> AdapterHealth:
@@ -451,5 +854,9 @@ class AntigravityACPAdapter:
         if self.client is not None:
             await self.client.close()
             self.client = None
+        for terminal in tuple(self._terminals.values()):
+            await self._stop_terminal(terminal)
+        self._terminals.clear()
         self._session_queues.clear()
         self._active_sessions.clear()
+        self._active_prompt_tasks.clear()
