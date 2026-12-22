@@ -83,11 +83,16 @@ class ConformanceGateway:
                     },
                 })
         if _capability in ("test_tool_with_logging", "test_logging_tool") and publisher is not None:
-            await publisher({
-                "jsonrpc": "2.0",
-                "method": "notifications/message",
-                "params": {"level": "info", "logger": "conformance", "data": "test log"},
-            })
+            for index in range(3):
+                await publisher({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {
+                        "level": "info",
+                        "logger": "conformance",
+                        "data": f"fixture log {index + 1}",
+                    },
+                })
         raw = arguments.get("arguments", {})
         client_capabilities = kwargs.get("client_capabilities") or {}
         if _capability == "test_missing_capability" and "sampling" not in client_capabilities:
