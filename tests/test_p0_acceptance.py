@@ -140,6 +140,13 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
             await server.close()
         self.assertTrue(adapter.closed)
 
+    async def test_worker_rpc_soak_preserves_results_and_health(self):
+        metrics = await run_worker_rpc_soak(duration_seconds=6.0, concurrency=8)
+        self.assertGreater(metrics["completed_requests"], 0)
+        self.assertGreater(metrics["health_probes"], 1)
+        self.assertEqual(metrics["active_after_soak"], 0)
+        self.assertTrue(metrics["all_request_ids_unique"])
+
 
 async def run_worker_rpc_soak(duration_seconds: float, concurrency: int) -> dict:
     """Run an authenticated synthetic-worker soak and return bounded metrics."""
@@ -236,13 +243,6 @@ async def run_worker_rpc_soak(duration_seconds: float, concurrency: int) -> dict
     finally:
         stop_health.set()
         await server.close()
-
-    async def test_worker_rpc_soak_preserves_results_and_health(self):
-        metrics = await run_worker_rpc_soak(duration_seconds=6.0, concurrency=8)
-        self.assertGreater(metrics["completed_requests"], 0)
-        self.assertGreater(metrics["health_probes"], 1)
-        self.assertEqual(metrics["active_after_soak"], 0)
-        self.assertTrue(metrics["all_request_ids_unique"])
 
 
 class P0HTTPAdversarialTests(unittest.IsolatedAsyncioTestCase):
