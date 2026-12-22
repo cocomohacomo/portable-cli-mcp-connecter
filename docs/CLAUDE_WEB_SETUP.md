@@ -1,17 +1,22 @@
 # Claude Webから呼び出すための設定手順（Windows）
 
-USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエージェントとして呼び出すまでの手順です。例ではUSBを `E:`、このリポジトリを `E:\pcmc`、CLIなどを置くフォルダーを `E:\pcmc\portable-runtime` とします。PCにPython 3.11以上が必要です。コマンドはPowerShellで実行します。
+USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエージェントとして呼び出すまでの手順です。USBは `F:`、このリポジトリは `F:\pcmc`、CLIなどを置くフォルダーは `F:\pcmc\portable-runtime` とします。PCにPython 3.11以上が必要です。コマンドはPowerShellで実行します。
+
+ドライブ文字が変わった場合は、`cd F:\pcmc` の `F:` だけを読み替えてください。設定は `portable-runtime` からの相対パスなので、書き直しも `verify` のやり直しも不要です。
 
 ## 最初の1回
 
 1. **インストールと初期化**
 
    ```powershell
-   cd E:\pcmc
-   py -m pip install -e ".[claude]"
+   git clone -b claude/project-thread-fvtfr6 https://github.com/cocomohacomo/portable-cli-mcp-connecter.git F:\pcmc
+   cd F:\pcmc
+   py -m pip install ".[claude]"
    py -m portable_cli_mcp.cli --root portable-runtime init
    mkdir portable-runtime\bin, portable-runtime\work
    ```
+
+   PR 18をマージした後は、`-b claude/project-thread-fvtfr6` を省きます。`pip install` に `-e` は付けません。付けるとドライブ文字が記録され、文字が変わったときに起動できなくなります。コードを更新したら `pip install` をやり直します。
 
 2. **ngrokの準備**: [ngrok](https://dashboard.ngrok.com/)の無料アカウントを作り、Windows版の `ngrok.exe` を `portable-runtime\bin` に置きます。ダッシュボードで固定ドメイン（Domains）と認証トークン（Your Authtoken）を確認し、トークンをこのPCに登録します。トークンはUSBではなく、PCの `%LocalAppData%\ngrok\ngrok.yml` に保存されます。
 
@@ -52,7 +57,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
 7. **接続を許可**: 別のPowerShellでコードを発行し、開いた許可画面に入力します（10分間有効・1回限り）。
 
    ```powershell
-   cd E:\pcmc
+   cd F:\pcmc
    py -m portable_cli_mcp.cli --root portable-runtime oauth-code --scope claude:session.send --scope antigravity:session.send
    ```
 
@@ -60,7 +65,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
 
 ## 2回目以降
 
-USBを挿し、手順5だけを実行します。終了は `Ctrl+C` です。`stopped` と表示されてからUSBを取り外してください。別のPCでは、手順1の `pip install`、手順2のトークン登録、手順4をそのPCでも行います。
+USBを挿し、`cd F:\pcmc` の後に手順5だけを実行します。終了は `Ctrl+C` です。`stopped` と表示されてからUSBを取り外してください。別のPCでは、手順1の `pip install`、手順2のトークン登録、手順4をそのPCでも行います。
 
 ## 使い方の注意
 
