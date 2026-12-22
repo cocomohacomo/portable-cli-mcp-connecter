@@ -38,8 +38,7 @@ Runtime observes each new readiness identity, drains and removes the old proxy,
 marks only that provider's active ledger runs UNKNOWN, and attaches a new
 identity-pinned proxy. It never replays an interrupted request. A generation is
 attempted only once; failed attachment remains fail-closed until a new generation
-is observed. Windows
-process-tree cleanup remains best-effort pending Job Objects. A regression test
+is observed. Windows process-tree cleanup uses a kill-on-close Job Object. Guardian now creates every Windows child with `CREATE_SUSPENDED`, assigns it to the Job Object, then resumes its sole initial thread. Provider code cannot execute or create descendants before Job membership is established. Failure to create/assign the Job or resume exactly one initial thread aborts startup; the Job handle is closed and the child is terminated. A regression test
 forces 2 MB of post-readiness stdout and verifies that the worker receives EOF
 and exits without Guardian having to kill it.
 
@@ -68,24 +67,33 @@ and exits without Guardian having to kill it.
 - A terminal run-state notification is published after stream completion. Historical duplicate runs are not re-published.
 - SSE delivery failures do not interrupt an otherwise-running provider operation. Token revocation or MCP session deletion terminates an open SSE stream.
 - MCP `notifications/cancelled` is correlated to active tools/call requests by session and JSON-RPC request ID. The gateway asks the native adapter to cancel first; confirmed cancellation becomes CANCELLED, while an unconfirmed/error acknowledgement becomes UNKNOWN. The local call task is then stopped without overwriting that terminal state.
-- Current limitation: a raw HTTP disconnect is not itself interpreted as a cancellation notification. Official MCP conformance and cancellation fault-injection tests remain open.
+- Current limitation: a raw HTTP disconnect is not itself interpreted as an MCP cancellation notification; it is treated as a transport disconnect and any uncertain provider outcome remains UNKNOWN. Official MCP conformance and cancellation fault-injection validation remain open.
+
+## MCP Streamable HTTP protocol profiles
+
+The transport now has two deliberately separated profiles:
+
+- 2026-07-28: stateless POST-only routing, no protocol session ID, no GET/DELETE event channel, mandatory `MCP-Protocol-Version` and `Mcp-Method` header/body matching, `Mcp-Name` validation for tools/call, and request-scoped SSE for progress/native stream events.
+- 2025-03-26, 2025-06-18, and 2025-11-25 compatibility: legacy initialize/session lifecycle, GET SSE, Last-Event-ID replay, DELETE session, and correlated notifications/cancelled. Protocol version is bound to each session; later legacy versions require the version header on subsequent requests.
+
+The modern profile is implemented and is undergoing official conformance validation. It validates required protocolVersion/clientCapabilities metadata, protocol version and method headers, tool-name headers, Base64 sentinels, schema-declared Mcp-Param-* values, Accept negotiation, bounded chunked bodies, and loopback Host/Origin policy. It implements server/discover, tools/list, tools/call, subscriptions/listen, request-scoped SSE, progress/log notifications, input_required results and tools-only capability advertisement. The 2026-07-28 server-stateless conformance scenario reached 28/28, and tool-list, simple-text, progress, custom-header and tool-error scenarios passed on a reviewed head. The 2025-11-25 compatibility run passed initialize, tools/list, simple-text and progress; its logging fixture was corrected to emit three events, and the rerun plus SSE multi-stream scenario remain pending. Protocol-version session binding for legacy revisions has focused regression coverage. Modern profile support must not be inferred from legacy replay tests.
+
+## Platform support policy
+
+- Supported and CI-validated platforms: Windows and Linux (Ubuntu).
+- macOS is intentionally unsupported; no macOS compatibility claim or CI job is maintained.
+- macOS-specific validation is not a release acceptance gate.
 
 ## Residual work register
 
 | Priority | Area | Remaining work | Acceptance evidence |
 |---|---|---|---|
-| P0 | Worker IPC | Connect Guardian startup handshake to authenticated IPC endpoint | Integration test starts a worker and verifies identity + secret |
-| P0 | Worker IPC | Implement supervisor-side worker proxy for invoke, stream, cancel, health, shutdown | Contract tests against a fake worker |
-| P0 | Worker IPC | Add request correlation, deadline propagation, backpressure, and bounded queues | Slow consumer and concurrent request tests |
-| P0 | Worker IPC | Fence stale generations and reconcile worker death to UNKNOWN | Kill/restart fault-injection tests |
-| P0 | Lifecycle | Ensure Guardian reaps the full process tree on all supported OSes | Windows Job Object + POSIX process-group tests |
-| P0 | MCP | Complete MCP protocol conformance, response negotiation edge cases, and HTTP disconnect/cancellation fault injection | official protocol conformance suite + disconnect fault injection |
-| P1 | Runtime | Register provider adapters from validated configuration | startup integration tests |
-| P1 | Runtime | Probe live provider handshake and behavior before publishing AVAILABLE | negative and positive capability probes |
+| P0-1 | Windows process lifecycle | [implemented; CI pending] CREATE_SUSPENDED + Job assignment + primary-thread resume; kill-on-close descendant-tree regression and abrupt Guardian-termination child/descendant fault-injection tests added. Remaining: Windows CI acceptance | Windows matrix plus descendant-tree and abrupt Guardian-termination fault injection |
+| P0-2 | MCP Streamable HTTP | [implemented; targeted official conformance CI pending] 2026-07-28 stateless POST with server/discover, subscriptions/listen, tool calls, request-scoped SSE, progress/log notifications, input_required results, Base64 Mcp-Name and schema-declared Mcp-Param validation; 2025-03-26/06-18/11-25 stateful compatibility with version-bound sessions, GET SSE replay, DELETE, logging and cancellation. Remaining: final 2025 SSE multi-stream run and full JSON-RPC/schema edge matrix; resources/prompts/sampling/elicitation server capabilities remain outside this tools-focused gateway | Official targeted MCP scenarios plus transport regression tests |
+| P0-3 | Worker RPC | [implemented; CI pending] bounded pull queues, active-poll lease renewal, abandoned stream expiry, idempotent slot release, concurrent terminal/close/expiry tests, finite timeout and absolute deadline enforcement, worker stdin-EOF shutdown, in-flight IPC handler cancellation, bounded shutdown waits and active stream cleanup | deterministic race tests, worker EOF shutdown and IPC cancellation tests |
 | P1 | Claude | Complete SDK permission callbacks, hooks, tools, MCP controls, and full session-store/subagent coverage | SDK fake + authenticated live CLI tests |
-| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods and test cancellation outcomes | ACP conformance fixture tests |
-| P1 | Security | Bind ApprovalBroker to all provider permission requests and audit decisions | allow/deny/expiry/race tests |
-| P1 | Security | Credential vault, rotation, revocation, backup and recovery | threat-model and recovery tests |
+| P1 | Antigravity | Complete ACP filesystem, terminal, elicitation, permission and cancellation mapping; negotiate optional methods | ACP conformance fixture tests |
+| P1 | Security | Credential lifecycle, rotation, revocation, backup and recovery | threat-model and recovery tests |
 | P1 | Operations | Cross-process heartbeat, health and status registry | supervisor crash/restart tests |
 | P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
 | P2 | Portability | USB filesystem, sudden removal, safe-eject and WAL compatibility | physical test matrix |
@@ -100,23 +108,22 @@ and exits without Guardian having to kill it.
 3. [done] Register the generation-pinned proxy with AdapterHost from Runtime configuration.
 4. [done] Add worker-generation identity to every RPC request and response.
 5. [done] Route invoke, stream, cancel, health and close through that proxy API.
-6. [partial] Apply bounded stream leases, bounded concurrency, backpressure, and request correlation; end-to-end deadline propagation still needs launcher integration.
+6. [done] Apply bounded stream leases, bounded concurrency, backpressure, request correlation, finite timeouts and absolute deadline propagation.
 7. [done] Mark the affected provider's in-flight ledger runs UNKNOWN on worker death.
    Never automatically replay non-idempotent operations.
-8. Add fault injection for abrupt exit, delayed response, duplicate response,
-   stale generation, malformed frame, and consumer disconnect.
+8. [done] Add fault injection for parent-liveness EOF, active stream cleanup, delayed/duplicate terminal response suppression, stale generation, malformed frame, and consumer disconnect. Full authenticated live-provider crash/restart remains an integration acceptance check.
 
 ### Batch B: MCP streaming transport (partial implementation added)
 
 1. [done] Negotiate JSON versus SSE responses for POST requests.
 2. [done] Add authenticated GET SSE streams with bearer-scoped event IDs, bounded replay, and `Last-Event-ID` recovery.
 3. [done] Reject stale replay cursors with HTTP 409 and enforce payload limits.
-4. [partial] Add transport tests for replay, response negotiation, and replay-window expiry; CI has not yet validated them.
+4. [done] Add transport tests for replay, response negotiation, chunked framing, custom parameter headers, cancellation, shutdown, and replay-window expiry.
 5. [done] Wire SessionEventBridge provider stream events to session-scoped SSE notifications when the MCP progress token is supplied.
 6. [done] Isolate each session's event buffer and terminate streams after session deletion or token revocation.
 7. [done] Correlate MCP `notifications/cancelled` to active calls; ask the provider to cancel before stopping the local task and preserve UNKNOWN when confirmation is absent.
 8. [partial] Propagate raw HTTP disconnects only where protocol semantics and provider confirmation make cancellation safe.
-9. Run the official MCP Streamable HTTP conformance suite and hostile-input tests.
+9. [partial] Run the official MCP Streamable HTTP conformance suite and hostile-input tests; 2026-07-28 core scenarios passed, while the corrected 2025 logging fixture and SSE multi-stream scenario await a green rerun.
 
 ### Batch C: Runtime and provider parity
 
@@ -129,7 +136,7 @@ and exits without Guardian having to kill it.
 
 ### Batch D: release hardening
 
-1. Windows Job Objects and POSIX process-group cleanup.
+1. [implemented; CI validation pending] Windows `CREATE_SUSPENDED` + Job assignment + primary-thread resume, abrupt Guardian kill/descendant fault injection, plus POSIX process-group cleanup regression coverage.
 2. Cross-process health and heartbeat.
 3. Credential lifecycle and encrypted vault for officially supported credential
    types only. Never scrape OS keychains or copy raw keychain secrets.
@@ -153,11 +160,25 @@ and exits without Guardian having to kill it.
 
 ## Validation status
 
-Worker RPC tests include generation mismatch and abandoned-stream cleanup;
-Supervisor tests cover stdin startup handoff, readiness forwarding, clean
-shutdown, and high-volume worker stdout draining. HTTP tests cover SSE response
-negotiation, per-session replay isolation, progress notification forwarding, and
-replay-window expiry. Bridge tests verify worker IPC failure becomes UNKNOWN;
-gateway tests verify provider stream notifications and terminal state publication. Native-provider fake tests cover Claude session helpers and negotiated Antigravity session lifecycle methods. Runtime/provider live-start tests still require installed Claude SDK
+Worker RPC tests include generation mismatch, duplicate terminal suppression,
+abandoned-stream cleanup, finite timeout/deadline validation, parent stdin EOF,
+and active stream cleanup. Authenticated IPC tests verify server shutdown cancels
+in-flight handlers. Supervisor tests cover stdin startup handoff, readiness
+forwarding, clean shutdown, high-volume worker stdout draining, suspended Windows
+startup and abrupt Guardian death terminating child/descendant processes. HTTP
+tests cover SSE response negotiation, per-session replay isolation, progress and
+severity-filtered log notifications, custom parameter headers, chunked framing,
+shutdown cancellation, and replay-window expiry. Bridge tests verify worker IPC
+failure becomes UNKNOWN; gateway tests verify provider stream notifications and
+terminal state publication. Native-provider fake tests cover Claude session helpers and negotiated Antigravity session lifecycle methods. Runtime/provider live-start tests still require installed Claude SDK
 or an authenticated Antigravity CLI. Current branch CI must complete before this
 batch is marked validated. Do not merge this branch until all required CI jobs pass and the remaining integration boundaries are accurately represented in docs.
+
+
+## Windows process-tree hardening batch
+
+- Guardian creates a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigns the worker process, and retains the handle for the worker lifetime.
+- If Guardian exits unexpectedly, Windows closes the handle and terminates assigned descendants. If Job creation or assignment fails, startup aborts instead of silently degrading.
+- Windows children are created suspended; Guardian verifies exactly one initial thread, assigns the process to the kill-on-close Job, and resumes that thread only after successful assignment. This closes the spawn-to-assignment execution race. Any unexpected thread count or resume failure fails closed.
+- POSIX continues to use a new session/process group and TERM-to-KILL escalation.
+- Windows regression tests verify the child cannot execute before Job assignment, starts only after the primary thread is resumed, and that abrupt Guardian termination closes the Job Object and terminates child plus grandchild. These tests await Windows CI acceptance.

@@ -12,7 +12,8 @@ Claude Agent SDKとAntigravity ACPのアダプターはWorker内で起動でき�
 
 - Python 3.11以上
 - 追加ランタイム依存なし（初期基盤はPython標準ライブラリのみ）
-- Windows / macOS / LinuxをCI対象とする
+- 対応OS: Windows / Linux
+- macOSは非対応（動作保証・CI対象外）
 
 開発用インストール:
 
@@ -76,7 +77,7 @@ portable-runtime/
 python -m unittest discover -s tests -v
 ```
 
-CIはUbuntu / Windows / macOSとPython 3.11 / 3.12 / 3.13の組み合わせで実行します。
+CIはUbuntu / WindowsとPython 3.11 / 3.12 / 3.13の組み合わせで実行します。macOSは対応対象外であり、CIにも含めません。
 
 ## 仕様
 

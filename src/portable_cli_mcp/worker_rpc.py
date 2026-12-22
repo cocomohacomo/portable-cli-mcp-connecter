@@ -10,6 +10,8 @@ import asyncio
 import os
 import secrets
 import time
+import math
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass
 from typing import Any, AsyncIterator
 
@@ -20,6 +22,33 @@ from .adapter import (
 from .capabilities import ProviderCapabilities
 from .ipc import AuthenticatedIPCClient, AuthenticatedIPCServer, IPCError
 from .worker_protocol import WorkerIdentity
+
+
+def _request_timeout_seconds(request: AdapterRequest) -> float | None:
+    """Return the tightest monotonic budget implied by timeout and UTC deadline."""
+    budgets: list[float] = []
+    if request.timeout_seconds is not None:
+        timeout = request.timeout_seconds
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600")
+        try:
+            timeout_value = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0 or timeout_value > 3600:
+            raise ValueError("request timeout_seconds must be finite and between 0 and 3600")
+        budgets.append(timeout_value)
+    if request.deadline is not None:
+        if not isinstance(request.deadline, str):
+            raise ValueError("request deadline must be an ISO-8601 string")
+        try:
+            deadline = datetime.fromisoformat(request.deadline.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("request deadline must be a valid ISO-8601 timestamp") from exc
+        if deadline.tzinfo is None:
+            raise ValueError("request deadline must include a timezone")
+        budgets.append((deadline.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+    return max(0.0, min(budgets)) if budgets else None
 
 
 def _request_dict(request: AdapterRequest) -> dict[str, Any]:
@@ -153,7 +182,13 @@ class AdapterWorkerRPCServer:
         return {"provider_id": self.adapter.provider_id, "manifest": self._manifest.to_dict()}
 
     async def _invoke(self, params: dict[str, Any]) -> dict[str, Any]:
-        result = await self.adapter.invoke(_request_from_dict(params["request"]))
+        request = _request_from_dict(params["request"])
+        timeout = _request_timeout_seconds(request)
+        if timeout is None:
+            result = await self.adapter.invoke(request)
+        else:
+            async with asyncio.timeout(timeout):
+                result = await self.adapter.invoke(request)
         return _result_dict(result)
 
     async def _cancel(self, params: dict[str, Any]) -> bool:
@@ -163,10 +198,18 @@ class AdapterWorkerRPCServer:
         return asdict(await self.adapter.health())
 
     async def _pump(self, request: AdapterRequest, queue: asyncio.Queue) -> None:
-        try:
+        async def consume() -> None:
             async for event in self.adapter.stream(request):
                 await queue.put({"event": _event_dict(event)})
             await queue.put({"done": True})
+
+        try:
+            timeout = _request_timeout_seconds(request)
+            if timeout is None:
+                await consume()
+            else:
+                async with asyncio.timeout(timeout):
+                    await consume()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -185,31 +228,54 @@ class AdapterWorkerRPCServer:
             raise
         return {"stream_id": stream_id}
 
+    async def _release_stream(
+        self, stream_id: str, stream: _WorkerStream, *, cancel: bool
+    ) -> bool:
+        # Pop before awaiting so terminal delivery, explicit close, and lease
+        # expiry cannot release the same semaphore slot more than once.
+        if self._streams.get(stream_id) is not stream:
+            return False
+        self._streams.pop(stream_id, None)
+        if cancel:
+            # Wake a concurrent pull waiting on an empty queue. It will observe
+            # the removed stream and fail promptly instead of waiting 15s.
+            if not stream.queue.full():
+                stream.queue.put_nowait({"error": "stream_closed"})
+            if not stream.task.done():
+                stream.task.cancel()
+        await asyncio.gather(stream.task, return_exceptions=True)
+        self._stream_slots.release()
+        return True
+
     async def _stream_next(self, params: dict[str, Any]) -> dict[str, Any]:
         stream_id = params["stream_id"]
         stream = self._streams.get(stream_id)
         if stream is None:
             raise IPCError("unknown stream")
         stream.touched_at = time.monotonic()
+        poll_timeout = min(15.0, max(0.1, self.stream_idle_timeout / 2))
         try:
-            value = await asyncio.wait_for(stream.queue.get(), timeout=15.0)
+            value = await asyncio.wait_for(stream.queue.get(), timeout=poll_timeout)
         except TimeoutError:
+            if self._streams.get(stream_id) is not stream:
+                raise IPCError("stream expired or closed")
+            # An active consumer renews its lease on each empty long-poll;
+            # only abandoned streams are reclaimed by the lease sweeper.
+            stream.touched_at = time.monotonic()
             return {"pending": True}
+        if self._streams.get(stream_id) is not stream:
+            raise IPCError("stream expired or closed")
         stream.touched_at = time.monotonic()
         if value.get("done") or value.get("error"):
-            self._streams.pop(stream_id, None)
-            self._stream_slots.release()
-            await asyncio.gather(stream.task, return_exceptions=True)
+            await self._release_stream(stream_id, stream, cancel=False)
         return value
 
     async def _stream_close(self, params: dict[str, Any]) -> bool:
-        stream = self._streams.pop(params["stream_id"], None)
+        stream_id = params["stream_id"]
+        stream = self._streams.get(stream_id)
         if stream is None:
             return False
-        stream.task.cancel()
-        await asyncio.gather(stream.task, return_exceptions=True)
-        self._stream_slots.release()
-        return True
+        return await self._release_stream(stream_id, stream, cancel=True)
 
     async def _close_adapter(self, _params: dict[str, Any]) -> bool:
         if self._adapter_closed:
@@ -226,9 +292,9 @@ class AdapterWorkerRPCServer:
                 self._lease_task.cancel()
                 await asyncio.gather(self._lease_task, return_exceptions=True)
                 self._lease_task = None
-            await self._close_adapter({})
-        finally:
             await self._server.close()
+        finally:
+            await self._close_adapter({})
 
 
 class AdapterWorkerRPCProxy:

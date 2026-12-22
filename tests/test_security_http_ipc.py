@@ -49,6 +49,28 @@ class SecurityBrokerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IPCServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_close_cancels_inflight_handler(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def blocked(_params):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        server = AuthenticatedIPCServer({"blocked": blocked}, "z" * 48)
+        port = await server.start()
+        client = AuthenticatedIPCClient("127.0.0.1", port, "z" * 48, timeout=5)
+        request = asyncio.create_task(client.call("blocked", {}))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(server.close(), timeout=2)
+        self.assertTrue(cancelled.is_set())
+        with self.assertRaises((IPCError, ConnectionError, OSError)):
+            await asyncio.wait_for(request, 2)
+
     async def test_authenticated_loopback_rpc(self):
         server = AuthenticatedIPCServer({"echo": lambda p: asyncio.sleep(0, result=p)},
                                         "x" * 48)
@@ -85,7 +107,13 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, method, path, headers, payload=None):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         body = b"" if payload is None else json.dumps(payload).encode()
-        headers = {**headers, "Content-Length": str(len(body))}
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            **headers,
+            "Content-Length": str(len(body)),
+        }
+        if headers.get("Mcp-Session-Id") and "MCP-Protocol-Version" not in headers:
+            headers["MCP-Protocol-Version"] = "2025-03-26"
         writer.write((f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n" +
                       "".join(f"{k}: {v}\r\n" for k,v in headers.items()) + "\r\n").encode() + body)
         await writer.drain()

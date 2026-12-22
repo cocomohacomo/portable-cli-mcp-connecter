@@ -8,6 +8,8 @@ import queue
 import signal
 import sys
 import threading
+import ctypes
+from ctypes import wintypes
 from typing import Any
 
 
@@ -17,6 +19,152 @@ def _read_commands(events: queue.Queue[str | None]) -> None:
             events.put(line)
     finally:
         events.put(None)
+
+
+def _create_windows_kill_job(pid: int):
+    """Return a kill-on-close Job Object owning pid and its descendants."""
+    if os.name != "nt":
+        return None
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class EXTENDED_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BASIC_LIMIT), ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    process_handle = None
+    try:
+        limits = EXTENDED_LIMIT()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        process_handle = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+        if not process_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel32.AssignProcessToJobObject(job, process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return job
+    except BaseException:
+        kernel32.CloseHandle(job)
+        raise
+    finally:
+        if process_handle:
+            kernel32.CloseHandle(process_handle)
+
+
+def _resume_windows_primary_thread(pid: int) -> None:
+    """Resume the initial thread only after the process joins its Job Object."""
+    if os.name != "nt":
+        return
+
+    class THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(entry)
+        thread_ids: list[int] = []
+        ctypes.set_last_error(0)
+        ok = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        if not ok:
+            error = ctypes.get_last_error()
+            if error != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(error)
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                thread_ids.append(int(entry.th32ThreadID))
+            ctypes.set_last_error(0)
+            ok = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+            if not ok:
+                error = ctypes.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError(error)
+        if len(thread_ids) != 1:
+            raise RuntimeError(
+                f"expected one suspended primary thread for pid {pid}, found {len(thread_ids)}"
+            )
+        thread = kernel32.OpenThread(0x0002, False, thread_ids[0])
+        if not thread:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            previous_suspend_count = kernel32.ResumeThread(thread)
+            if previous_suspend_count == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if previous_suspend_count != 1:
+                raise RuntimeError(
+                    "unexpected primary-thread suspend count; refusing partial resume"
+                )
+        finally:
+            kernel32.CloseHandle(thread)
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
+def _close_windows_job(job_handle) -> None:
+    if job_handle and os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(job_handle)
 
 
 async def _drain_stdout(reader: asyncio.StreamReader) -> None:
@@ -70,6 +218,7 @@ async def _main() -> int:
         return 70
     child = None
     stdout_drain: asyncio.Task | None = None
+    job_handle = None
     try:
         spec: dict[str, Any] = json.loads(first)
         argv = spec["argv"]
@@ -77,7 +226,11 @@ async def _main() -> int:
             raise ValueError("invalid argv")
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess = __import__("subprocess")
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_SUSPENDED", 0x00000004)
+            )
         else:
             kwargs["start_new_session"] = True
         worker_mode = "startup_payload" in spec
@@ -87,6 +240,11 @@ async def _main() -> int:
             stdout=asyncio.subprocess.PIPE if worker_mode else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL, **kwargs,
         )
+        if os.name == "nt":
+            # The primary thread is still suspended: assign it before provider
+            # code can execute or create descendants.
+            job_handle = _create_windows_kill_job(child.pid)
+            _resume_windows_primary_thread(child.pid)
         worker_ready = None
         if worker_mode:
             assert child.stdin is not None and child.stdout is not None
@@ -109,6 +267,7 @@ async def _main() -> int:
             await _stop_child(child, 1.0)
         if stdout_drain is not None:
             await asyncio.gather(stdout_drain, return_exceptions=True)
+        _close_windows_job(job_handle)
         print(json.dumps({"error": type(exc).__name__}), flush=True)
         return 71
 
@@ -122,9 +281,11 @@ async def _main() -> int:
             await _stop_child(child, grace)
             if stdout_drain is not None:
                 await asyncio.gather(stdout_drain, return_exceptions=True)
+            _close_windows_job(job_handle)
             return 0
     if stdout_drain is not None:
         await asyncio.gather(stdout_drain, return_exceptions=True)
+    _close_windows_job(job_handle)
     return int(child.returncode or 0)
 
 
