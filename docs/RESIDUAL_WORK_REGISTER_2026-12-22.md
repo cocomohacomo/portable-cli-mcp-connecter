@@ -78,6 +78,12 @@ The transport now has two deliberately separated profiles:
 
 The modern profile is implemented and is undergoing official conformance validation. It validates required protocolVersion/clientCapabilities metadata, protocol version and method headers, tool-name headers, Base64 sentinels, schema-declared Mcp-Param-* values, Accept negotiation, bounded chunked bodies, and loopback Host/Origin policy. It implements server/discover, tools/list, tools/call, subscriptions/listen, request-scoped SSE, progress/log notifications, input_required results and tools-only capability advertisement. The 2026-07-28 server-stateless conformance scenario reached 28/28, and tool-list, simple-text, progress, custom-header and tool-error scenarios passed on a reviewed head. The 2025-11-25 compatibility run passed initialize, tools/list, simple-text and progress; its logging fixture was corrected to emit three events, and the rerun plus SSE multi-stream scenario remain pending. Protocol-version session binding for legacy revisions has focused regression coverage. Modern profile support must not be inferred from legacy replay tests.
 
+## Platform support policy
+
+- Supported and CI-validated platforms: Windows and Linux (Ubuntu).
+- macOS is intentionally unsupported; no macOS compatibility claim or CI job is maintained.
+- macOS-specific validation is not a release acceptance gate.
+
 ## Residual work register
 
 | Priority | Area | Remaining work | Acceptance evidence |
