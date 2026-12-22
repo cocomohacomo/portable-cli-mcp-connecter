@@ -196,16 +196,16 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 
 - The worker receives the same shared ApprovalBroker database as the Antigravity adapter. SDK can-use-tool requests are durably queued with provider/request correlation, redacted details, bounded timeout, and fail-closed deny on timeout, missing broker, or explicit denial.
 - SDK options now cover allowed/disallowed tools, MCP server declarations, settings sources, system prompt, extra directories, max budget, fallback model, and existing cwd/model/max-turns/permission mode.
-- Authenticated MCP headers, arbitrary environment injection, embedded URL userinfo, and secret-like fields are rejected in portable worker configuration. A host-bound Credential Broker is required before secret-bearing MCP server configs can be enabled.
+- Authenticated remote MCP servers now use non-secret `auth_ref` identifiers in portable config. The adapter resolves them through the host OS keyring at connection time and injects the secret into in-memory SDK headers only. Embedded headers, environment blocks, URL userinfo, and secret-like fields remain rejected. Missing references or untrusted/unavailable keyring backends fail closed.
 - Declarative PreToolUse deny hooks are supported. Arbitrary Python callbacks are not deserialized from JSON. Full lifecycle hook event coverage and native custom-tool registration remain open.
 - Added public SDK client operations for live permission-mode and model changes, context usage, file rewind, background task stop, MCP server status, enable/disable, and reconnect.
 - The dangerous bypassPermissions mode is rejected at adapter construction and runtime mode changes.
-- Added fake SDK tests for approval allow/deny, fail-closed behavior, client controls, unsafe modes, and credential-bearing config rejection.
+- Added fake SDK tests for approval allow/deny, fail-closed behavior, client controls, unsafe modes, credential-bearing config rejection, host credential reference resolution, and settings/MCP isolation.
 
 ### Antigravity ACP client services
 
 - ACP initialize now advertises the implemented filesystem and terminal client capabilities.
-- fs/read_text_file is confined to the configured workspace and bounded to 4 MiB. fs/write_text_file is workspace-confined, bounded to 2 MiB, requires explicit durable approval, and uses temporary-file replacement.
+- fs/read_text_file is confined to the configured workspace and bounded to 4 MiB by the actual read operation (not a racy stat-only check). fs/write_text_file is workspace-confined, bounded to 2 MiB, requires explicit durable approval, and uses temporary-file replacement.
 - terminal/create uses argv-based process creation without a shell, requires explicit approval, confines cwd to the workspace, filters inherited environment to a small host-safe allowlist, rejects secret-like env names and protected variable overrides, and caps captured output at 1 MiB.
 - terminal/output, wait_for_exit, kill, and release are implemented. Commands are bounded to a 300-second wait; the Worker process Job Object/Guardian boundary owns descendant cleanup.
 - session/request_permission is mapped to ACP one-shot allow/reject options. Form elicitation can return structured content supplied through approval-decide --decision-json after basic schema validation; URL elicitation remains declined.
@@ -217,3 +217,12 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 - The implementation is protocol/fake-provider tested only. No real Claude account, Antigravity account, live CLI credentials, or hardware USB filesystem was used.
 - Capability manifests remain UNKNOWN. No SDK import, ACP initialize, configuration, or fake test alone promotes a capability to AVAILABLE.
 - PR #4 P0 merge gate is still separate. P1 work is staged on PR #5, based on the P0 branch; do not merge P1 until P0 is merged and the current P1 head has a fully green cross-platform matrix.
+
+
+## P1 hardening follow-up
+
+- Claude Agent SDK receives `setting_sources=[]` by default and `strict_mcp_config=True` explicitly, avoiding ambient host settings and undeclared host MCP servers. Explicit user/project/local setting sources remain configurable.
+- Remote Claude MCP credentials are host-bound: portable configuration stores only `auth_ref`; the SDK receives the resolved header in memory immediately before client construction. Secret values are not written to portable config, worker startup JSON, or the approval/event ledger.
+- ACP file reads enforce the 4 MiB cap against bytes actually read, protecting against a file growing after a preliminary metadata check.
+- Native worker option schemas now validate provider-specific types, finite timeout/budget bounds, safe setting-source names, and bounded string arrays before worker startup.
+- Remaining: run the full P1 cross-platform CI after P0 is merged, validate against installed supported Claude Agent SDK versions, test real OS keyring backends on Windows/macOS/Linux, and perform authenticated live Claude/Antigravity integration tests.
