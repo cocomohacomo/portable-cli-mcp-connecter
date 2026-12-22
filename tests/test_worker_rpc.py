@@ -173,6 +173,27 @@ class WorkerRPCTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IPCError):
             await self.proxy.health()
 
+    async def test_stale_proxy_rejects_replacement_worker_generation(self):
+        previous_identity = self.proxy._identity
+        self.assertIsNotNone(previous_identity)
+        await self.server.close()
+
+        replacement_adapter = FakeAdapter()
+        replacement_secret = secrets.token_urlsafe(32)
+        replacement_server = AdapterWorkerRPCServer(
+            replacement_adapter, replacement_secret, stream_idle_timeout=1.0,
+        )
+        replacement_port = await replacement_server.start()
+        try:
+            replacement_proxy = AdapterWorkerRPCProxy(
+                "fake", "127.0.0.1", replacement_port,
+                replacement_secret, expected_identity=previous_identity,
+            )
+            with self.assertRaisesRegex(IPCError, "generation"):
+                await replacement_proxy.detect_capabilities()
+        finally:
+            await replacement_server.close()
+
     async def test_abandoned_stream_expires_and_releases_worker_slot(self):
         opened = await self.proxy._call(
             "adapter.stream.open",

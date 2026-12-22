@@ -78,22 +78,22 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
             await proxy.start()
             requests = [
                 AdapterRequest(f"load-{index}", "echo", {"index": index})
-                for index in range(160)
+                for index in range(512)
             ]
-            gate = asyncio.Semaphore(24)
+            gate = asyncio.Semaphore(32)
 
             async def invoke_bounded(request):
                 async with gate:
                     return await proxy.invoke(request)
 
             results = await asyncio.gather(*(invoke_bounded(request) for request in requests))
-            self.assertEqual(len(results), 160)
+            self.assertEqual(len(results), 512)
             self.assertEqual(
                 Counter(item.request_id for item in results),
                 Counter(item.request_id for item in requests),
             )
             self.assertTrue(all(item.status == "succeeded" for item in results))
-            self.assertEqual(adapter.completed, 160)
+            self.assertEqual(adapter.completed, 512)
             self.assertEqual(adapter.active, 0)
             self.assertGreaterEqual(adapter.max_active, 2)
             self.assertTrue((await proxy.health()).ready)
