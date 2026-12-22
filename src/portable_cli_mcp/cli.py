@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     decide = commands.add_parser("approval-decide", help="Approve or deny a pending request")
     decide.add_argument("approval_id")
     decide.add_argument("--allow", action="store_true", help="Approve (default is deny)")
+    decide.add_argument("--decision-json", help="Optional JSON object with structured elicitation content")
     return parser
 
 
@@ -84,7 +85,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(runtime.approval_broker.pending(), ensure_ascii=False, indent=2))
             return 0
         if args.command == "approval-decide":
-            changed = runtime.approval_broker.decide(args.approval_id, allow=args.allow)
+            decision = None
+            if args.decision_json:
+                decision = json.loads(args.decision_json)
+                if not isinstance(decision, dict):
+                    raise ValueError("--decision-json must be a JSON object")
+            changed = runtime.approval_broker.decide(
+                args.approval_id, allow=args.allow, decision=decision
+            )
             print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
             return 0 if changed else 2
         if args.command == "serve":
