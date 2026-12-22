@@ -176,3 +176,15 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 - Windows children are created suspended; Guardian verifies exactly one initial thread, assigns the process to the kill-on-close Job, and resumes that thread only after successful assignment. This closes the spawn-to-assignment execution race. Any unexpected thread count or resume failure fails closed.
 - POSIX continues to use a new session/process group and TERM-to-KILL escalation.
 - Windows regression tests verify the child cannot execute before Job assignment, starts only after the primary thread is resumed, and that abrupt Guardian termination closes the Job Object and terminates child plus grandchild. These tests await Windows CI acceptance.
+
+
+## Claude Agent SDK parity implementation batch (in progress)
+
+- Added a durable permission callback backed by the shared ApprovalBroker. Every permission request is bound to the active adapter request, redacted before persistence, time-bounded, and denied when no broker, explicit approval, or timely decision exists.
+- Worker startup now constructs the Claude adapter with the same shared approval database used by the MCP approval commands.
+- Added public SDK client operations for live permission-mode changes, model changes, context usage, file rewind, background task stop, MCP server status/toggle/reconnect.
+- Added typed SDK options for allowed/disallowed tools, MCP server declarations, settings sources, system prompt, additional directories, budget, and fallback model.
+- Added declarative PreToolUse deny hooks. Arbitrary user Python callbacks are intentionally not accepted over JSON worker configuration.
+- bypassPermissions is rejected. MCP credentials in worker configuration (env, headers, tokens, API keys, passwords, or URL userinfo) are rejected; authenticated MCP server credential injection remains gated on a host-bound credential provider.
+- Added fake-SDK tests for durable allow/deny decisions, fail-closed behavior, dynamic controls, unsafe permission mode rejection, and credential rejection.
+- Remaining: SDK-version compatibility checks, complete hook event coverage, MCP server credential broker integration, native tool/custom-tool registration lifecycle, live Claude CLI authenticated integration tests, and behavioral capability promotion. No capability is marked AVAILABLE by configuration alone.

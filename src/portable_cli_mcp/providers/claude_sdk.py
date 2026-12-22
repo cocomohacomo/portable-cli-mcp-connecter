@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import importlib.util
+import math
+from urllib.parse import urlsplit
 from typing import Any, Mapping
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
@@ -30,7 +32,7 @@ def _plain(value: Any) -> Any:
 
 class ClaudeAgentSDKAdapter:
     provider_id = "claude"
-    adapter_version = "0.1.0"
+    adapter_version = "0.2.0"
 
     def __init__(
         self, *, cwd: str | None = None, permission_mode: str | None = None,
@@ -55,19 +57,19 @@ class ClaudeAgentSDKAdapter:
         self.approval_timeout = float(approval_timeout)
         self.allowed_tools = self._string_list(allowed_tools, "allowed_tools")
         self.disallowed_tools = self._string_list(disallowed_tools, "disallowed_tools")
-        self.mcp_servers = self._validate_mcp_servers(mcp_servers or {})
+        self.mcp_servers = self._validate_mcp_servers(mcp_servers if mcp_servers is not None else {})
         self.setting_sources = self._string_list(setting_sources, "setting_sources")
         self.system_prompt = system_prompt
         self.add_dirs = self._string_list(add_dirs, "add_dirs")
         self.max_budget_usd = max_budget_usd
         self.fallback_model = fallback_model
-        if permission_mode == "bypassPermissions":
-            raise ValueError("bypassPermissions is disabled by the portable runtime")
+        if permission_mode not in (None, "default", "acceptEdits", "plan", "dontAsk", "auto"):
+            raise ValueError("unsupported or unsafe permission mode")
         if max_budget_usd is not None and (
             isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float))
-            or max_budget_usd <= 0
+            or not math.isfinite(float(max_budget_usd)) or max_budget_usd <= 0
         ):
-            raise ValueError("max_budget_usd must be a positive number")
+            raise ValueError("max_budget_usd must be a finite positive number")
         self._sdk: Any = None
         self._client: Any = None
         self._lock = asyncio.Lock()
@@ -99,8 +101,13 @@ class ClaudeAgentSDKAdapter:
             kind = config.get("type")
             if kind is not None and kind not in ("http", "sse"):
                 raise ValueError("MCP server type must be http or sse")
-            if kind in ("http", "sse") and not isinstance(config.get("url"), str):
-                raise ValueError("remote MCP server requires a URL")
+            if kind in ("http", "sse"):
+                url = config.get("url")
+                if not isinstance(url, str):
+                    raise ValueError("remote MCP server requires a URL")
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                    raise ValueError("remote MCP URL must be an HTTP(S) URL without embedded credentials")
             if "command" in config and not isinstance(config.get("command"), str):
                 raise ValueError("MCP stdio command must be a string")
             result[name] = dict(config)
@@ -137,6 +144,8 @@ class ClaudeAgentSDKAdapter:
                     raise ValueError("hook rule must be an object")
                 matcher = rule.get("matcher")
                 deny_tools = self._string_list(rule.get("deny_tools", []), "deny_tools")
+                if not deny_tools:
+                    raise ValueError("PreToolUse deny hook requires at least one deny_tools entry")
                 reason = rule.get("reason", "Blocked by portable CLI policy")
                 if matcher is not None and not isinstance(matcher, str):
                     raise ValueError("hook matcher must be a string or null")

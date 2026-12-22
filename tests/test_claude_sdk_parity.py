@@ -61,6 +61,7 @@ class ClaudeParityTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 broker = ApprovalBroker(Path(tmp) / "security.sqlite3", poll_interval=0.01)
                 sdk = types.ModuleType("claude_agent_sdk")
+                sdk.__path__ = []
                 sdk_types = types.ModuleType("claude_agent_sdk.types")
                 class Allow:
                     def __init__(self, **kwargs): self.kwargs = kwargs
@@ -116,6 +117,12 @@ class ClaudeParityTests(unittest.TestCase):
             })
         with self.assertRaises(ValueError):
             ClaudeAgentSDKAdapter(permission_mode="bypassPermissions")
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={
+                "remote": {"type": "http", "url": "https://user:pass@example.invalid/mcp"}
+            })
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(hooks={"PreToolUse": [{"matcher": "Bash"}]})
 
 
 if __name__ == "__main__":
