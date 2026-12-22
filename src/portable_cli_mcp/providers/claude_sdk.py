@@ -204,8 +204,9 @@ class ClaudeAgentSDKAdapter:
             options["setting_sources"] = self.setting_sources
         if self.add_dirs:
             options["add_dirs"] = self.add_dirs
-        if self.approval_broker is not None:
-            options["can_use_tool"] = self._permission_callback
+        # Always install the callback. Without a broker it returns PermissionResultDeny,
+        # preventing the SDK from falling back to an unmediated interactive permission path.
+        options["can_use_tool"] = self._permission_callback
         if self._hooks:
             options["hooks"] = self._build_hooks()
         if resume is not None:

@@ -109,6 +109,11 @@ class ClaudeParityTests(unittest.TestCase):
                     else: sys.modules["claude_agent_sdk.types"] = old_types
         asyncio.run(run())
 
+    def test_permission_callback_is_installed_even_without_broker(self):
+        adapter = ClaudeAgentSDKAdapter()
+        options = adapter._options_kwargs()
+        self.assertIs(options["can_use_tool"], adapter._permission_callback)
+
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
         with self.assertRaises(ValueError):
             ClaudeAgentSDKAdapter(mcp_servers={
