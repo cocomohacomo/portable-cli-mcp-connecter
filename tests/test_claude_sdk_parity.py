@@ -154,6 +154,15 @@ class ClaudeParityTests(unittest.TestCase):
         )
         with self.assertRaises(AdapterError):
             missing._options_kwargs()
+        invalid = ClaudeAgentSDKAdapter(
+            credential_broker=Credentials("bad\\r\\nX-Injected: yes"),
+            mcp_servers={"docs": {
+                "type": "http", "url": "https://example.invalid/mcp",
+                "auth_ref": "bad-token",
+            }},
+        )
+        with self.assertRaises(AdapterError):
+            invalid._options_kwargs()
 
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
         with self.assertRaises(ValueError):
