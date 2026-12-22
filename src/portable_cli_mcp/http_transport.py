@@ -23,6 +23,33 @@ class MCPHTTPError(RuntimeError):
     pass
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def _strict_json_loads(payload: bytes) -> Any:
+    """Decode RFC JSON without duplicate members or NaN/Infinity extensions."""
+    return json.loads(
+        payload,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_json_constant,
+    )
+
+
+_HTTP_TOKEN_CHARS = frozenset(
+    "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+
+
 _MCP_LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 
 
@@ -928,19 +955,42 @@ class MCPStreamableHTTPServer:
             line = await asyncio.wait_for(reader.readline(), 5)
             if not line:
                 return
-            parts = line.decode("ascii", "replace").strip().split()
-            if len(parts) != 3:
+            if not line.endswith(b"\r\n") or len(line) > 8192:
                 await self._response(writer, 400, {"error": "invalid request line"})
+                return
+            try:
+                parts = line[:-2].decode("ascii").split(" ")
+            except UnicodeDecodeError:
+                parts = []
+            if (
+                len(parts) != 3 or any(not part for part in parts)
+                or parts[2] != "HTTP/1.1"
+            ):
+                await self._response(writer, 400, {"error": "invalid HTTP/1.1 request line"})
                 return
             method, path, _ = parts
             headers: dict[str, str] = {}
+            header_bytes = 0
             while True:
                 line = await asyncio.wait_for(reader.readline(), 5)
-                if line in (b"\r\n", b"\n", b""):
+                header_bytes += len(line)
+                if header_bytes > 32768 or len(headers) >= 100 or len(line) > 8192:
+                    await self._response(writer, 400, {"error": "HTTP headers exceed limits"})
+                    return
+                if line == b"\r\n":
                     break
-                if b":" in line:
-                    key, value = line.decode("latin-1").split(":", 1)
-                    headers[key.strip().lower()] = value.strip()
+                if not line.endswith(b"\r\n") or b":" not in line:
+                    await self._response(writer, 400, {"error": "malformed HTTP header"})
+                    return
+                raw_key, raw_value = line[:-2].decode("latin-1").split(":", 1)
+                if (
+                    not raw_key or any(char not in _HTTP_TOKEN_CHARS for char in raw_key)
+                    or raw_key.lower() in headers
+                    or any(ord(char) < 0x20 and char != "\t" or ord(char) == 0x7f for char in raw_value)
+                ):
+                    await self._response(writer, 400, {"error": "invalid or duplicate HTTP header"})
+                    return
+                headers[raw_key.lower()] = raw_value.strip()
 
             if path != "/mcp":
                 await self._response(writer, 404, {"error": "not found"})
@@ -1098,14 +1148,28 @@ class MCPStreamableHTTPServer:
                 return
             modern_transport = headers.get("mcp-protocol-version") == "2026-07-28"
             try:
-                message = json.loads(body)
-            except json.JSONDecodeError:
+                message = _strict_json_loads(body)
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
                 if modern_transport:
                     await self._response(writer, 400, {"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "Parse error"}})
                 else:
                     await self._response(writer, 400, {"error": "invalid JSON"})
                 return
+            if isinstance(message, dict) and message.get("jsonrpc") == "2.0":
+                if (
+                    not isinstance(message.get("method"), str)
+                    or not message.get("method")
+                    or ("id" in message and (
+                        message["id"] is None
+                        or isinstance(message["id"], bool)
+                        or not isinstance(message["id"], (str, int))
+                    ))
+                    or ("params" in message and not isinstance(message["params"], dict))
+                ):
+                    await self._response(writer, 400, {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request"}})
+                    return
             if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and "id" not in message and not headers.get("mcp-session-id"):
                 await self._response(writer, 202)
                 return
