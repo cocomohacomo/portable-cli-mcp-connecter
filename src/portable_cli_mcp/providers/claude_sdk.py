@@ -117,16 +117,35 @@ class ClaudeAgentSDKAdapter:
             raise ValueError(f"{name} must be a list of non-empty strings")
         return list(value)
 
-    @staticmethod
-    def _validate_mcp_servers(value: Mapping[str, Any]) -> dict[str, Any]:
+    @classmethod
+    def _contains_portable_mcp_secret(cls, value: Any) -> bool:
+        if isinstance(value, Mapping):
+            for key, nested in value.items():
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                # These are non-secret references/format controls used to look
+                # up host-held credentials at connection time.
+                if normalized in {"authref", "authheader", "authprefix"}:
+                    continue
+                if normalized in {"env", "headers"} or any(
+                    marker in normalized
+                    for marker in ("authorization", "token", "secret", "password", "apikey", "credential")
+                ):
+                    return True
+                if cls._contains_portable_mcp_secret(nested):
+                    return True
+        elif isinstance(value, (list, tuple)):
+            return any(cls._contains_portable_mcp_secret(item) for item in value)
+        return False
+
+    @classmethod
+    def _validate_mcp_servers(cls, value: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(value, Mapping):
             raise ValueError("mcp_servers must be an object")
         result: dict[str, Any] = {}
-        forbidden = {"env", "headers", "authorization", "token", "api_key", "password"}
         for name, config in value.items():
             if not isinstance(name, str) or not name or not isinstance(config, Mapping):
                 raise ValueError("each MCP server needs a name and object configuration")
-            if any(str(key).lower() in forbidden for key in config):
+            if cls._contains_portable_mcp_secret(config):
                 raise ValueError("MCP credentials must be supplied through a host credential provider, not worker config")
             kind = config.get("type")
             if kind is not None and kind not in ("http", "sse"):
