@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import unittest
+from collections import Counter
 
 from portable_cli_mcp.adapter import (
     AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult,
@@ -87,7 +88,10 @@ class P0WorkerLoadTests(unittest.IsolatedAsyncioTestCase):
 
             results = await asyncio.gather(*(invoke_bounded(request) for request in requests))
             self.assertEqual(len(results), 160)
-            self.assertEqual({item.request_id for item in results}, {item.request_id for item in requests})
+            self.assertEqual(
+                Counter(item.request_id for item in results),
+                Counter(item.request_id for item in requests),
+            )
             self.assertTrue(all(item.status == "succeeded" for item in results))
             self.assertEqual(adapter.completed, 160)
             self.assertEqual(adapter.active, 0)
