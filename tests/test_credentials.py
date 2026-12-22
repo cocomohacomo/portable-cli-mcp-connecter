@@ -70,6 +70,11 @@ class HostCredentialLifecycleTests(unittest.TestCase):
         self.assertFalse(self.credentials.exists("mcp", "docs-token"))
         self.assertFalse(self.credentials.delete("mcp", "docs-token"))
 
+    def test_unicode_credentials_round_trip_and_rotate(self):
+        self.credentials.set("mcp", "unicode-token", "初期-秘密")
+        self.assertTrue(self.credentials.rotate("mcp", "unicode-token", "更新-秘密"))
+        self.assertEqual(self.credentials.get("mcp", "unicode-token"), "更新-秘密")
+
     def test_rotation_failure_restores_previous_credential(self):
         self.credentials.set("mcp", "docs-token", "previous-secret")
         self.backend.corrupt_next_write = True
