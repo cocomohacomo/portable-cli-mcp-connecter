@@ -108,7 +108,7 @@ class HostCredentialBroker:
         self, provider: str, credential_id: str, new_secret: str,
         *, expected_previous: str | None = None,
     ) -> bool:
-        """Replace an existing credential, with compare-and-swap and verified rollback."""
+        """Replace an existing credential with an expected-current guard and verified rollback."""
         account = self._account(provider, credential_id)
         self._validate_secret(new_secret)
         if expected_previous is not None:
