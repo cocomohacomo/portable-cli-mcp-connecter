@@ -92,6 +92,10 @@ jobs:
         run: python tests/run_ci.py
 
   test:
+    # Run the macOS matrix first so the combined Ubuntu/Windows matrix cannot
+    # consume every hosted-runner slot while macOS cells are waiting.
+    needs: test-macos
+    if: always()
     timeout-minutes: 20
     strategy:
       fail-fast: false
