@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -52,7 +53,7 @@ class StatusRegistry:
         *,
         now: float | None = None,
     ) -> dict[str, Any]:
-        if state not in self.STATES:
+        if not isinstance(state, str) or state not in self.STATES:
             raise ValueError("invalid runtime status state")
         if not isinstance(health, Mapping):
             raise ValueError("health snapshot must be a mapping")
@@ -127,7 +128,8 @@ class StatusRegistry:
 
         if not isinstance(snapshot, dict):
             return None
-        if snapshot.get("version") != self.VERSION:
+        version = snapshot.get("version")
+        if isinstance(version, bool) or version != self.VERSION:
             return None
         if not isinstance(snapshot.get("instance_id"), str) or not snapshot["instance_id"]:
             return None
@@ -136,9 +138,11 @@ class StatusRegistry:
         if isinstance(snapshot.get("sequence"), bool) or not isinstance(snapshot.get("sequence"), int) or snapshot["sequence"] < 1:
             return None
         heartbeat_at = snapshot.get("heartbeat_at")
-        if isinstance(heartbeat_at, bool) or not isinstance(heartbeat_at, (int, float)):
+        if (isinstance(heartbeat_at, bool) or not isinstance(heartbeat_at, (int, float))
+                or not math.isfinite(float(heartbeat_at))):
             return None
-        if snapshot.get("state") not in self.STATES or not isinstance(snapshot.get("health"), dict):
+        state = snapshot.get("state")
+        if not isinstance(state, str) or state not in self.STATES or not isinstance(snapshot.get("health"), dict):
             return None
 
         age = max(0.0, (time.time() if now is None else float(now)) - float(heartbeat_at))
