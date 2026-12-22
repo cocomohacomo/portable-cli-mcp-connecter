@@ -78,6 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "init" and args.root:
+            Path(args.root).expanduser().mkdir(parents=True, exist_ok=True)
         root = discover_portable_root(args.root)
         if args.command == "init":
             initialize_layout(root)

@@ -255,7 +255,8 @@ def load_config(root: Path) -> RuntimeConfig:
     if not path.exists():
         return RuntimeConfig()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Windows editors may save the file with a byte order mark.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"Cannot read {path}: {exc}") from exc
     return RuntimeConfig.from_mapping(raw)

@@ -14,6 +14,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
    py -m pip install ".[claude]"
    py -m portable_cli_mcp.cli --root portable-runtime init
    mkdir portable-runtime\bin, portable-runtime\work
+   dir portable-runtime\config\runtime.json
    ```
 
    PR 18をマージした後は、`-b claude/project-thread-fvtfr6` を省きます。`pip install` に `-e` は付けません。付けるとドライブ文字が記録され、文字が変わったときに起動できなくなります。コードを更新したら `pip install` をやり直します。
