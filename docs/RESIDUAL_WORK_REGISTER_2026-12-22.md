@@ -84,6 +84,14 @@ The modern profile is implemented and is undergoing official conformance validat
 - macOS is intentionally unsupported; no macOS compatibility claim or CI job is maintained.
 - macOS-specific validation is not a release acceptance gate.
 
+## Behavioral verification gate and session.send
+
+- `portable-cli-mcp verify <provider>` runs the real operation through the isolated worker and publishes the capability only when the observed reply is correct. `verification.py` lists the probes; a capability without a probe cannot be verified. Only `session.send` has one.
+- A verification is bound to a fingerprint of CLI version and size, adapter settings, host and OS user. A mismatch, or a failed or interrupted recheck, leaves the capability UNKNOWN.
+- `session.send` is implemented for both providers, always starts a new conversation, and reports provider errors as FAILED runs. Claude workers accept `cli_path`.
+- Tested with a fake ACP agent through the real Runtime/Guardian/worker path, and with fake SDK clients for Claude. A real signed-out Claude CLI was correctly refused. Not yet tested: a successful `verify` with signed-in Claude or Antigravity CLIs, a physical USB drive, or a Windows host with either CLI.
+- Known gaps: ACP permission responses are not nested as the ACP schema requires, so approvals during an Antigravity turn need a fix and a probe. A duplicate request ID returns the stored run state without the original answer.
+
 ## Residual work register
 
 | Priority | Area | Remaining work | Acceptance evidence |
@@ -128,7 +136,7 @@ The modern profile is implemented and is undergoing official conformance validat
 ### Batch C: Runtime and provider parity
 
 1. [done] Load adapters only from validated provider configuration.
-2. [partial] Perform native handshake and behavior probes.
+2. [partial] Perform native handshake and behavior probes. `session.send` has a probe; other operations do not.
 3. [done] Publish only individually verified capabilities as AVAILABLE.
 4. [partial] Claude public SDK session listing, metadata, transcript, fork, delete, rename, tag, and subagent helpers are now exposed; finish permissions, hooks, tools, and MCP controls.
 5. [partial] Antigravity ACP session list/load/fork/resume/close/delete/set-title are capability-gated; finish filesystem, terminal, elicitation, and complete permission/cancellation mapping.

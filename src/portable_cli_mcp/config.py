@@ -78,7 +78,7 @@ class RuntimeConfig:
                     "cwd", "permission_mode", "model", "max_turns", "hooks",
                     "approval_timeout", "allowed_tools", "disallowed_tools",
                     "mcp_servers", "setting_sources", "system_prompt", "add_dirs",
-                    "max_budget_usd", "fallback_model",
+                    "max_budget_usd", "fallback_model", "cli_path",
                 },
                 "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
             }[provider]
@@ -105,6 +105,13 @@ class RuntimeConfig:
                 for key in ("cwd", "model", "system_prompt", "fallback_model"):
                     if key in options and options[key] is not None and not isinstance(options[key], str):
                         raise ConfigError(f"Claude {key} must be a string")
+                if "cli_path" in options:
+                    cli_path = options["cli_path"]
+                    if not isinstance(cli_path, str) or not cli_path.strip() or "\x00" in cli_path:
+                        raise ConfigError("Claude cli_path must be a non-empty executable path")
+                    if cli_path.rstrip(". ").lower().endswith((".cmd", ".bat")):
+                        # The Agent SDK refuses batch shims because cmd.exe re-parses arguments.
+                        raise ConfigError("Claude cli_path must be a native executable, not a .cmd/.bat file")
                 if "max_turns" in options and (
                     isinstance(options["max_turns"], bool) or
                     not isinstance(options["max_turns"], int) or options["max_turns"] < 1

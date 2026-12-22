@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import getpass
 import asyncio
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 from . import __version__
 from .config import ConfigError, discover_portable_root, initialize_layout, load_config
 from .runtime import Runtime
+from .verification import PROBES
 
 
 def _prompt_secret(prompt: str) -> str:
@@ -31,6 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", help="Validate configuration and persistent state")
     commands.add_parser("status", help="Show local runtime readiness")
     commands.add_parser("probe", help="Detect installed Claude/Antigravity interfaces and persist capability inventory")
+    verify = commands.add_parser(
+        "verify",
+        help="Send one real test prompt to a configured CLI and publish the capability only if it works",
+    )
+    verify.add_argument("provider", choices=("claude", "antigravity"))
+    verify.add_argument("--capability", default="session.send", choices=sorted(PROBES))
+    verify.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for the reply (1..3600)")
     commands.add_parser("supervise", help="Run configured adapter processes under the supervisor")
     serve = commands.add_parser("serve", help="Run the authenticated MCP Streamable HTTP endpoint on loopback")
     serve.add_argument("--host", default="127.0.0.1")
@@ -65,11 +74,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Initialized portable runtime at {root}")
             return 0
         config = load_config(root)
+        if args.command == "verify":
+            if args.provider not in config.workers:
+                raise ConfigError(f"provider {args.provider!r} is not listed under workers in config/runtime.json")
+            if not 1 <= args.timeout <= 3600:
+                raise ValueError("--timeout must be between 1 and 3600 seconds")
+            # Another provider's broken setup must not block this verification.
+            config = dataclasses.replace(
+                config, adapters={}, workers={args.provider: config.workers[args.provider]}
+            )
+            outcome = asyncio.run(_verify(Runtime(root, config), args.provider, args.capability, args.timeout))
+            print(json.dumps(dataclasses.asdict(outcome), ensure_ascii=False, indent=2))
+            return 0 if outcome.verified else 1
         runtime = Runtime(root, config)
         if args.command == "probe":
-            from .providers.detection import detect_antigravity, detect_claude
+            from .providers.detection import detect_antigravity, detect_claude, resolve_command
 
-            manifests = (detect_claude(), detect_antigravity())
+            def configured(provider: str, option: str, default: str) -> str:
+                options = config.workers.get(provider, {}).get("options", {})
+                return resolve_command(options.get(option, default), root)
+
+            manifests = (
+                detect_claude(command=configured("claude", "cli_path", "claude")),
+                detect_antigravity(command=configured("antigravity", "command", "agy")),
+            )
             reports = []
             for manifest in manifests:
                 persisted = runtime.store.save_capability_manifest(manifest.to_dict())
@@ -157,6 +185,14 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         print(f"portable-cli-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+
+
+async def _verify(runtime: Runtime, provider: str, capability: str, timeout: float):
+    await runtime.start()
+    try:
+        return await runtime.adapter_host.verify_capability(provider, capability, timeout_seconds=timeout)
+    finally:
+        await runtime.stop()
 
 
 async def _serve(runtime: Runtime, host: str, port: int) -> None:

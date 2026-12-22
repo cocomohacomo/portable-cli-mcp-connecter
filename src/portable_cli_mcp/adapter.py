@@ -156,6 +156,7 @@ class AdapterHost:
                 detected = await adapter.detect_capabilities()
                 if detected.provider_id != provider_id:
                     raise AdapterError("Adapter provider_id does not match detected capability manifest")
+                detected = self._apply_verifications(detected)
                 await adapter.start()
                 if self.store is not None:
                     self.store.save_capability_manifest(detected.to_dict())
@@ -169,6 +170,64 @@ class AdapterHost:
                     pass
                 raise
             return detected
+
+    def _apply_verifications(self, detected: ProviderCapabilities) -> ProviderCapabilities:
+        """Publish only capabilities whose probe passed in this exact environment."""
+        from .verification import PROBES
+
+        fingerprint = detected.environment_fingerprint
+        if self.store is None or not fingerprint:
+            return detected
+        for record in self.store.list_capability_verifications(detected.provider_id, fingerprint):
+            capability_id = record["capability_id"]
+            if capability_id in PROBES and detected.get(capability_id) is not None:
+                detected = detected.with_verification(
+                    capability_id, f"{record['verified_at']}: {record['evidence']}"
+                )
+        return detected
+
+    async def verify_capability(
+        self, provider_id: str, capability_id: str, *, timeout_seconds: float = 180.0
+    ):
+        """Run the real operation once and publish the capability only if it works.
+
+        This is the sole path that executes a capability that is not AVAILABLE.
+        Any earlier verification is withdrawn first, so an interrupted or failed
+        probe leaves the capability unpublished.
+        """
+        from .verification import PROBES, VerificationResult
+
+        if self._closed:
+            raise AdapterUnavailable("AdapterHost is closed")
+        adapter = self._adapters.get(provider_id)
+        semaphore = self._semaphores.get(provider_id)
+        if adapter is None or semaphore is None:
+            raise AdapterUnavailable(provider_id)
+        probe = PROBES.get(capability_id)
+        if probe is None:
+            raise AdapterError(f"No behavioral probe exists for {capability_id}")
+        if self.store is None:
+            raise AdapterError("Verification requires a persistent store")
+        async with semaphore:
+            provider = self.capabilities.get_provider(provider_id).with_verification(capability_id, None)
+            self.store.delete_capability_verification(provider_id, capability_id)
+            self.capabilities.register(provider, replace=True)
+            fingerprint = provider.environment_fingerprint
+            if not fingerprint:
+                return VerificationResult(
+                    provider_id, capability_id, False,
+                    "the CLI executable could not be identified: " + ", ".join(provider.diagnostics),
+                )
+            try:
+                verified, detail = await probe(adapter.invoke, timeout_seconds)
+            except Exception as exc:
+                verified, detail = False, f"probe raised {type(exc).__name__}: {str(exc)[:300]}"
+            if verified:
+                self.store.save_capability_verification(provider_id, capability_id, fingerprint, detail)
+                provider = self._apply_verifications(provider)
+                self.capabilities.register(provider, replace=True)
+            self.store.save_capability_manifest(provider.to_dict())
+            return VerificationResult(provider_id, capability_id, verified, detail)
 
     async def invoke(self, provider_id: str, request: AdapterRequest) -> AdapterResult:
         if self._closed:

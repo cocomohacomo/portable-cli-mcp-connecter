@@ -146,6 +146,14 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_capability_history
                     ON capability_manifests(provider_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS capability_verifications (
+                    provider_id TEXT NOT NULL,
+                    capability_id TEXT NOT NULL,
+                    environment_fingerprint TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    verified_at TEXT NOT NULL,
+                    PRIMARY KEY(provider_id, capability_id)
+                );
             """)
             version = db.execute("SELECT version FROM schema_meta WHERE singleton=1").fetchone()[0]
             if version == 1:
@@ -401,6 +409,39 @@ class StateStore:
                 "changed": True,
                 "changes": changes,
             }
+
+    def save_capability_verification(
+        self, provider_id: str, capability_id: str, environment_fingerprint: str, evidence: str
+    ) -> None:
+        """Record that a behavioral probe passed in one exact environment."""
+        if not environment_fingerprint:
+            raise ValueError("a verification requires an environment fingerprint")
+        with self._lock, self._connection() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO capability_verifications
+                   (provider_id,capability_id,environment_fingerprint,evidence,verified_at)
+                   VALUES(?,?,?,?,?)""",
+                (provider_id, capability_id, environment_fingerprint, evidence, utc_now()),
+            )
+
+    def delete_capability_verification(self, provider_id: str, capability_id: str) -> None:
+        with self._lock, self._connection() as db:
+            db.execute(
+                "DELETE FROM capability_verifications WHERE provider_id=? AND capability_id=?",
+                (provider_id, capability_id),
+            )
+
+    def list_capability_verifications(
+        self, provider_id: str, environment_fingerprint: str
+    ) -> list[dict[str, Any]]:
+        """Return verifications that apply to exactly this environment."""
+        with self._lock, self._connection() as db:
+            rows = db.execute(
+                """SELECT * FROM capability_verifications
+                   WHERE provider_id=? AND environment_fingerprint=? ORDER BY capability_id""",
+                (provider_id, environment_fingerprint),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def get_capability_manifest(self, provider_id: str) -> dict[str, Any] | None:
         with self._lock, self._connection() as db:

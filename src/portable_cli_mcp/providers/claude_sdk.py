@@ -9,12 +9,16 @@ import asyncio
 import importlib.metadata
 import importlib.util
 import math
+import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
+from .detection import identify_cli, resolve_command
+from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, send_description, send_result
 
 
 def _plain(value: Any) -> Any:
@@ -47,7 +51,11 @@ class ClaudeAgentSDKAdapter:
         setting_sources: list[str] | None = None,
         system_prompt: str | None = None, add_dirs: list[str] | None = None,
         max_budget_usd: float | None = None, fallback_model: str | None = None,
+        cli_path: str | None = None,
     ) -> None:
+        # Anchored now: the SDK runs the CLI with `cwd`, not the portable root.
+        self.cli_path = resolve_command(cli_path) if cli_path is not None else None
+        self._cli_executable: str | None = self.cli_path
         self.cwd = cwd
         self.permission_mode = permission_mode
         self.model = model
@@ -261,6 +269,9 @@ class ClaudeAgentSDKAdapter:
         ):
             if value is not None:
                 options[key] = value
+        if self._cli_executable is not None:
+            # Run exactly the executable that detection identified.
+            options["cli_path"] = self._cli_executable
         if self.allowed_tools:
             options["allowed_tools"] = self.allowed_tools
         if self.disallowed_tools:
@@ -285,6 +296,19 @@ class ClaudeAgentSDKAdapter:
             options["resume"] = resume
         return options
 
+    def _cli_command(self) -> str:
+        """Configured path first, then the SDK's own order: bundled CLI, then PATH."""
+        if self.cli_path is not None:
+            return self.cli_path
+        spec = importlib.util.find_spec("claude_agent_sdk")
+        if spec is not None and spec.origin:
+            name = "claude.exe" if os.name == "nt" else "claude"
+            bundled = Path(spec.origin).parent / "_bundled" / name
+            if bundled.is_file():
+                return str(bundled)
+        # The SDK refuses npm's claude.cmd on Windows, so never identify it here.
+        return "claude.exe" if os.name == "nt" else "claude"
+
     async def detect_capabilities(self) -> ProviderCapabilities:
         try:
             available = importlib.util.find_spec("claude_agent_sdk") is not None
@@ -295,10 +319,26 @@ class ClaudeAgentSDKAdapter:
                 self._version = importlib.metadata.version("claude-agent-sdk")
             except importlib.metadata.PackageNotFoundError:
                 self._version = "installed-version-unknown"
+        cli_version, fingerprint = "not-probed", ""
+        if available:
+            executable, cli_version, fingerprint = await asyncio.to_thread(
+                identify_cli, self._cli_command(), {
+                    "adapter": self.adapter_version, "sdk": self._version,
+                    "model": self.model, "fallback_model": self.fallback_model,
+                    "permission_mode": self.permission_mode, "max_turns": self.max_turns,
+                    "max_budget_usd": self.max_budget_usd, "system_prompt": self.system_prompt,
+                    "setting_sources": self.setting_sources,
+                },
+            )
+            if executable is not None:
+                self._cli_executable = executable
         caps = tuple(Capability(
             capability_id=cid, title=title, status=CapabilityStatus.UNKNOWN,
             interface="claude-agent-sdk",
-            limitations=("SDK import/connectivity does not prove operation-level parity; behavioral verification required",),
+            description=send_description("Claude Code") if cid == "session.send" else "",
+            input_schema=SEND_INPUT_SCHEMA if cid == "session.send" else {},
+            limitations=SEND_LIMITATIONS if cid == "session.send" else (
+                "SDK import/connectivity does not prove operation-level parity; behavioral verification required",),
             evidence=("official-claude-agent-sdk-public-api",),
         ) for cid, title in (
             ("session.send", "Send prompt"), ("session.stream", "Stream messages"),
@@ -320,7 +360,9 @@ class ClaudeAgentSDKAdapter:
         return ProviderCapabilities(
             self.provider_id, self._version, self.adapter_version, "claude-agent-sdk", caps,
             diagnostics=(("sdk=present" if available else "sdk=missing"),
+                         f"cli_version={cli_version}",
                          "capability_status=unknown_until_behavioral_verification"),
+            environment_fingerprint=fingerprint,
         )
 
     async def start(self) -> None:
@@ -336,6 +378,11 @@ class ClaudeAgentSDKAdapter:
 
     def _new_client(self):
         return self._client_type(options=self._options_type(**self._options_kwargs()))
+
+    async def _disconnect(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.disconnect()
 
     async def _connect(self):
         if not self._started:
@@ -532,26 +579,50 @@ class ClaudeAgentSDKAdapter:
         if request.operation != "session.send":
             raise AdapterError(f"Unsupported Claude SDK operation: {request.operation}")
         requested_session = request.session_id or request.payload.get("session_id")
-        if requested_session and requested_session != self._session_id:
-            await self.invoke(AdapterRequest(request.request_id, "session.resume",
-                                              {"session_id": requested_session}, requested_session))
         prompt = request.payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         async with self._lock:
+            if requested_session is None:
+                # Separate tasks must not see each other's conversation.
+                await self._disconnect()
+                self._session_id = None
+            elif requested_session != self._session_id:
+                await self.invoke(AdapterRequest(request.request_id, "session.resume",
+                                                  {"session_id": requested_session}, requested_session))
             client = await self._connect()
             self._active_request = request.request_id
             try:
                 await client.query(prompt)
-                messages = []
+                assistant_text: list[str] = []
+                final: Any = None
                 async for message in client.receive_response():
-                    plain = _plain(message)
-                    messages.append(plain)
                     sid = getattr(message, "session_id", None)
                     if sid:
                         self._session_id = str(sid)
-                return AdapterResult(request.request_id, "completed",
-                                     {"messages": messages}, self._session_id)
+                    if hasattr(message, "is_error") and hasattr(message, "num_turns"):
+                        final = message
+                    elif isinstance(content := getattr(message, "content", None), list) and hasattr(message, "model"):
+                        assistant_text.extend(
+                            block.text for block in content if isinstance(getattr(block, "text", None), str)
+                        )
+                text = getattr(final, "result", None)
+                if not isinstance(text, str):
+                    text = "\n".join(assistant_text)
+                if final is None:
+                    error = "no_result"
+                elif final.is_error:
+                    error = str(getattr(final, "subtype", None) or "error")
+                    if error == "success":  # An API failure is reported as success + is_error.
+                        error = "api_error"
+                else:
+                    error = None
+                return send_result(
+                    request.request_id, text, self._session_id, error=error,
+                    details={"num_turns": getattr(final, "num_turns", None),
+                             "total_cost_usd": getattr(final, "total_cost_usd", None)},
+                    usage=_plain(getattr(final, "usage", None)) or {},
+                )
             finally:
                 self._active_request = None
 

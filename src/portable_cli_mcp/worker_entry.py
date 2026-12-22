@@ -34,7 +34,7 @@ def _adapter(config: dict[str, Any]):
             "cwd", "permission_mode", "model", "max_turns", "hooks",
             "approval_timeout", "allowed_tools", "disallowed_tools", "mcp_servers",
             "setting_sources", "system_prompt", "add_dirs", "max_budget_usd",
-            "fallback_model",
+            "fallback_model", "cli_path",
         }
         if set(options) - allowed:
             raise ValueError("unsupported Claude worker option")

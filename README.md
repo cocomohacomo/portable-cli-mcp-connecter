@@ -70,6 +70,45 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 秘密情報は対話TTYの非表示プロンプトから入力し、確認入力を照合します。リダイレクトされた標準入力からの秘密入力は拒否します。秘密情報をコマンド引数・環境変数へ渡すオプションは設けていません。削除は既定で対話確認を要求し、`--yes` は自動化時に限って使用してください。別PCへの移行時はOSキーチェーンをコピーせず、対象PCで公式認証・資格情報登録をやり直します。バックアップには資格情報の秘密値を含めません。
 
+## CLIへのプロンプト送信（session.send）を公開する
+
+検出しただけの機能はMCPのツール一覧に出ません。`verify` が実際のCLIへテスト用プロンプトを1回送り、正しい返答を確認できた機能だけを公開します。現在確認できるのは `session.send` だけです。
+
+1. `config/runtime.json` にCLIを登録します。相対パスはポータブルルート（USB側）が起点です。名前だけを書くとPATHから探します。
+
+   ```json
+   {
+     "workers": {
+       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work"}},
+       "antigravity": {"options": {"command": "bin/agy.exe", "workspace": "work"}}
+     }
+   }
+   ```
+
+   使わないCLIの項目は書かないでください。`cwd` と `workspace` のフォルダーは先に作成します。Claudeの利用には `python -m pip install -e ".[claude]"` が必要です。`cli_path` を省略すると、SDK同梱のCLI、PATH上のCLIの順に使います。Windowsでは `claude.exe` を指定します（`.cmd` / `.bat` は不可）。
+
+2. 各CLIを直接起動してログインします。
+
+3. `serve` を停止した状態で確認します。契約中のプランの利用枠を少し消費します。
+
+   ```bash
+   portable-cli-mcp --root ./portable-runtime verify claude
+   portable-cli-mcp --root ./portable-runtime verify antigravity
+   ```
+
+   `"verified": true` なら成功です。失敗時は `detail` に理由が出て、以前の確認結果も取り消されます。
+
+4. トークンを発行して起動します。ツール名は `claude__session__send` / `antigravity__session__send` です。
+
+   ```bash
+   portable-cli-mcp --root ./portable-runtime token-issue --scope mcp:connect --scope claude:session.send --scope antigravity:session.send
+   portable-cli-mcp --root ./portable-runtime serve
+   ```
+
+確認結果は、CLIのバージョンとサイズ、主な設定、PC、OSユーザーの組み合わせに対して保存します。どれかが変わると公開を止めるので、`verify` をやり直してください。ログアウトは検知できず、その場合は呼び出しがエラーになります。
+
+`session.send` は毎回新しい会話を始めます。確認済みなのはプロンプトの往復だけで、会話の継続、ツール実行の承認、キャンセルは未確認です。
+
 ## ポータブルルート構成
 
 ```text
