@@ -43,7 +43,7 @@
 
 ## Long runs
 
-Claude on the web ends a tool call after 240 seconds. `session.send` therefore waits 180 seconds at most, then returns a `run_id` while the run continues. `run.result` reads the ledger, needs the same scope as `session.send`, and never calls the provider. At most 8 runs are active at once; Claude CLI runs are executed one after another.
+A Claude chat ends a tool call after 240 seconds, and a Claude Code session was seen to end one after 60. `session.send` therefore waits 45 seconds at most, then returns a `run_id` while the run continues. `run.result` reads the ledger, needs the same scope as `session.send`, and never calls the provider. At most 8 runs are active at once; Claude CLI runs are executed one after another.
 
 ## Host credential lifecycle
 

@@ -25,10 +25,11 @@ class MissingRequiredClientCapability(PermissionError):
         self.required_capabilities = required_capabilities
 
 
-# Claude on the web gives a tool call 240 seconds, and ngrok drops a connection
-# that stays silent for 5 minutes. Longer runs continue in the background.
+# A Claude chat gives a tool call 240 seconds, but Claude Code sessions were seen
+# to give up after 60, which loses the run_id. Answer before the shorter limit;
+# longer runs continue in the background.
 # https://claude.com/docs/connectors/building#design-within-the-size-and-timeout-limits
-MAX_WAIT_SECONDS = 180.0
+MAX_WAIT_SECONDS = 45.0
 MAX_ACTIVE_RUNS = 8
 
 # Reads a session.send run back from the ledger; it never calls the provider.

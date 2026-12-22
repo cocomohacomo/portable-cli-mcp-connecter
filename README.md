@@ -107,7 +107,7 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 確認結果は、CLIのバージョンとサイズ、主な設定、PC、OSユーザーの組み合わせに対して保存します。どれかが変わると公開を止めるので、`verify` をやり直してください。ログアウトは検知できず、その場合は呼び出しがエラーになります。
 
-180秒を超えた依頼は裏で続き、`run_id` を返します。`claude__run__result` / `antigravity__run__result` に渡すと答えを受け取れます。
+45秒を超えた依頼は裏で続き、`run_id` を返します。`claude__run__result` / `antigravity__run__result` に渡すと答えを受け取れます。
 
 `session.send` は毎回新しい会話を始めます。確認済みなのはプロンプトの往復だけで、会話の継続、ツール実行の承認、キャンセルは未確認です。
 
