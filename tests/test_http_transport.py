@@ -716,11 +716,17 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_replay_outside_bounded_window(self):
         session = await self.initialize()
-        for index in range(513):
-            await self.server.publish_event({
+        # Seed the bounded replay buffer directly: this test verifies the
+        # expired-cursor response, not the per-event publication path. Avoid
+        # 513 condition notifications that can starve slower CI event loops.
+        self.server._events[session] = [
+            (event_id, {
                 "jsonrpc": "2.0", "method": "notifications/message",
-                "params": {"index": index},
-            }, token="test-token", session_id=session)
+                "params": {"index": event_id},
+            })
+            for event_id in range(2, 514)
+        ]
+        self.server._session_event_ids[session] = 513
         reader, writer, status, _ = await self.request(
             "GET", session=session, accept="text/event-stream", last_event_id=0
         )
