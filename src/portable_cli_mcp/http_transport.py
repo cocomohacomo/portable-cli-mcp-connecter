@@ -1,6 +1,7 @@
 """MCP Streamable HTTP endpoint with JSON and resumable SSE delivery.
 
-The server binds to loopback unless a separately authenticated tunnel is configured.
+The server always binds to loopback. Requests that arrive through a tunnel are served
+only for the configured public host name, and only with OAuth access tokens.
 SSE replay is bounded to the most recent 512 published JSON-RPC messages.
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .gateway import MCPGatewayService, GatewayAuthorizationError, MissingRequiredClientCapability
+from .oauth import OAuthProvider
 
 
 class MCPHTTPError(RuntimeError):
@@ -292,7 +294,11 @@ class MCPStreamableHTTPServer:
         max_body_bytes: int = 1_000_000,
         token_validator: Callable[[str], bool] | None = None,
         allow_anonymous_loopback: bool = False,
+        oauth: OAuthProvider | None = None,
     ) -> None:
+        if oauth is not None and allow_anonymous_loopback:
+            # A tunnel connects from loopback, so this would expose the server.
+            raise ValueError("anonymous loopback access cannot be combined with a public URL")
         if host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("MCP HTTP must bind to loopback; remote access requires a secured tunnel")
         if not 0 <= port <= 65535:
@@ -301,7 +307,12 @@ class MCPStreamableHTTPServer:
             raise ValueError("max_body_bytes must be between 1024 and 16000000")
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
-        base_token_validator = token_validator or (lambda _token: False)
+        self.oauth = oauth
+        local_token_validator = token_validator or (lambda _token: False)
+        base_token_validator = (
+            local_token_validator if oauth is None
+            else lambda value: oauth.authenticate(value) or local_token_validator(value)
+        )
         self.allow_anonymous_loopback = bool(allow_anonymous_loopback)
         self.token_validator = (
             lambda value: value == "__anonymous_loopback__" or base_token_validator(value)
@@ -320,6 +331,28 @@ class MCPStreamableHTTPServer:
         self._subscription_tasks: set[asyncio.Task] = set()
         self._connection_tasks: set[asyncio.Task] = set()
         self._shutdown_event = asyncio.Event()
+
+    def _token_owner(self, token: str) -> str:
+        """Digest that owns a session; stable across OAuth access-token refreshes."""
+        grant_id = None if self.oauth is None else self.oauth.grant_id(token)
+        identity = token if grant_id is None else f"oauth-grant:{grant_id}"
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    async def _handle_oauth(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        method: str, target: str, headers: dict[str, str],
+    ) -> None:
+        body = b""
+        if method == "POST":
+            try:
+                body = await _read_http_body(reader, headers, 16_384)
+            except OverflowError:
+                await self._response(writer, 413, {"error": "request too large"})
+                return
+        path, _, query = target.partition("?")
+        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        response = self.oauth.handle(method, path, query, content_type, body)
+        await self._response(writer, response.status, response.body, response.headers)
 
     async def start(self) -> None:
         if self._server is not None:
@@ -406,12 +439,11 @@ class MCPStreamableHTTPServer:
             raise ValueError("SSE event must be a JSON-RPC 2.0 object")
         if not isinstance(token, str) or not self.token_validator(token):
             raise ValueError("valid bearer token is required to publish an SSE event")
-        if not isinstance(session_id, str) or not session_id or self._sessions.get(session_id) != hashlib.sha256(token.encode()).hexdigest():
+        if not isinstance(session_id, str) or not session_id or self._sessions.get(session_id) != self._token_owner(token):
             raise ValueError("valid MCP session is required to publish an SSE event")
         encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > self.max_body_bytes:
             raise ValueError("SSE event exceeds configured size limit")
-        token_digest = hashlib.sha256(token.encode()).hexdigest()
         async with self._event_condition:
             event_id = self._session_event_ids.get(session_id, 0) + 1
             self._session_event_ids[session_id] = event_id
@@ -441,7 +473,7 @@ class MCPStreamableHTTPServer:
                 ).encode("ascii")
             )
             await writer.drain()
-            token_digest = hashlib.sha256(token.encode()).hexdigest()
+            token_digest = self._token_owner(token)
             while not writer.is_closing():
                 if not self.token_validator(token) or self._sessions.get(session_id) != token_digest:
                     return
@@ -529,10 +561,15 @@ class MCPStreamableHTTPServer:
         payload: Any = None,
         headers: dict[str, str] | None = None,
     ) -> None:
-        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if isinstance(payload, bytes):
+            body = payload
+        else:
+            body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         phrases = {
             200: "OK",
+            201: "Created",
             202: "Accepted",
+            302: "Found",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
@@ -992,10 +1029,15 @@ class MCPStreamableHTTPServer:
                     return
                 headers[raw_key.lower()] = raw_value.strip()
 
+            via_public_host = self.oauth is not None and self.oauth.matches_host(headers.get("host", ""))
+            if via_public_host and self.oauth.handles(path.partition("?")[0]):
+                await self._handle_oauth(reader, writer, method, path, headers)
+                return
             if path != "/mcp":
                 await self._response(writer, 404, {"error": "not found"})
                 return
             auth = headers.get("authorization", "")
+            challenge = "Bearer" if self.oauth is None else self.oauth.challenge
             anonymous_loopback = False
             if not auth.startswith("Bearer "):
                 peer = writer.get_extra_info("peername")
@@ -1007,17 +1049,19 @@ class MCPStreamableHTTPServer:
                 if not self.allow_anonymous_loopback or not peer_is_loopback:
                     await self._response(
                         writer, 401, {"error": "bearer token required"},
-                        {"WWW-Authenticate": "Bearer"},
+                        {"WWW-Authenticate": challenge},
                     )
                     return
                 token = "__anonymous_loopback__"
                 anonymous_loopback = True
             else:
                 token = auth[7:].strip()
-            if not anonymous_loopback and not self.token_validator(token):
+            # Locally issued tokens are not meant for the public endpoint.
+            accepts = self.oauth.authenticate if via_public_host else self.token_validator
+            if not anonymous_loopback and not accepts(token):
                 await self._response(
                     writer, 401, {"error": "invalid or expired bearer token"},
-                    {"WWW-Authenticate": "Bearer"},
+                    {"WWW-Authenticate": challenge},
                 )
                 return
             host_header = headers.get("host", "").lower()
@@ -1036,7 +1080,7 @@ class MCPStreamableHTTPServer:
                 )
             except ValueError:
                 valid_host = False
-            if not valid_host:
+            if not valid_host and not via_public_host:
                 await self._response(writer, 400, {"error": "invalid Host header"})
                 return
             origin = headers.get("origin")
@@ -1065,7 +1109,7 @@ class MCPStreamableHTTPServer:
                     {"Allow": "POST"})
                 return
 
-            token_digest = hashlib.sha256(token.encode()).hexdigest()
+            token_digest = self._token_owner(token)
             if method == "GET":
                 session = headers.get("mcp-session-id", "")
                 if self._sessions.get(session) != token_digest:

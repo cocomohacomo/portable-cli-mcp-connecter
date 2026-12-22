@@ -24,6 +24,14 @@ class SecurityError(RuntimeError):
     pass
 
 
+def scope_allows(granted: Iterable[str], scope: str) -> bool:
+    """Match an exact scope, ``*``, or a ``provider:*`` wildcard."""
+    return any(
+        item in (scope, "*") or (item.endswith(":*") and scope.startswith(item[:-1]))
+        for item in granted
+    )
+
+
 class HostCredentialBroker:
     """Host-bound credentials stored only through a recognized OS keyring backend."""
 
@@ -217,10 +225,7 @@ class TokenBroker:
             return False
         if row["expires_at"] is not None and row["expires_at"] <= time.time():
             return False
-        scopes = json.loads(row["scopes_json"])
-        return scope in scopes or "*" in scopes or any(
-            granted.endswith(":*") and scope.startswith(granted[:-1]) for granted in scopes
-        )
+        return scope_allows(json.loads(row["scopes_json"]), scope)
 
     def revoke(self, token_id: str) -> bool:
         with self._lock, self._connect() as db:
