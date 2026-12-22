@@ -7,11 +7,15 @@ strings.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 from .capabilities import ProviderCapabilities
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class AdapterError(RuntimeError):
@@ -189,6 +193,8 @@ class AdapterHost:
                     result = await adapter.invoke(request)
             if result.request_id != request.request_id:
                 raise AdapterError("Adapter returned a mismatched request_id")
+            if result.status == "succeeded":
+                self._record_behavioral_success(provider_id, request, "invoke")
             return result
 
     async def stream(self, provider_id: str, request: AdapterRequest):
@@ -217,6 +223,8 @@ class AdapterHost:
                         raise AdapterError("Adapter event sequence must be strictly increasing")
                     previous_sequence = event.sequence
                     yield event
+                    if event.event_type == "completed":
+                        self._record_behavioral_success(provider_id, request, "stream")
             if request.timeout_seconds is None:
                 async for event in consume():
                     yield event
@@ -233,6 +241,25 @@ class AdapterHost:
             raise AdapterUnavailable(provider_id)
         self._cancelled_requests.add(request_id)
         return await adapter.cancel(request_id)
+
+    def _record_behavioral_success(
+        self, provider_id: str, request: AdapterRequest, evidence_kind: str
+    ) -> None:
+        """Record telemetry without turning an already-completed side effect into failure."""
+        evidence = f"{evidence_kind}:{request.operation}:request_id={request.request_id}"
+        try:
+            provider = self.capabilities.record_behavioral_verification(
+                provider_id, request.operation, success=True, evidence=evidence
+            )
+            if self.store is not None:
+                self.store.save_capability_manifest(provider.to_dict())
+        except Exception:
+            # The native operation has already succeeded. Persistence is best-effort;
+            # propagating this error could cause callers to retry a non-idempotent action.
+            _LOG.exception(
+                "Could not persist behavioral capability evidence for %s.%s",
+                provider_id, request.operation,
+            )
 
     def release_request(self, request_id: str) -> None:
         self._cancelled_requests.discard(request_id)
