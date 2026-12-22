@@ -1,0 +1,221 @@
+"""Small desktop window that starts and stops the server (`PortableCLI.pyw`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+DEFAULT_PORT = 8765
+# Supervisor, tunnel and database shutdown normally finish well within this.
+STOP_TIMEOUT_SECONDS = 60.0
+
+
+def console_python() -> str:
+    """`pythonw.exe` has no standard streams, so the server runs on `python.exe`."""
+    executable = Path(sys.executable)
+    if executable.name.lower() == "pythonw.exe":
+        return str(executable.with_name("python.exe"))
+    return str(executable)
+
+
+def free_port(preferred: int = DEFAULT_PORT) -> int:
+    """The tunnel hides the local port, so any free one will do."""
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return probe.getsockname()[1]
+    raise OSError("no free local port")
+
+
+class ServerProcess:
+    """Runs `serve` as a child that also stops when this process disappears."""
+
+    def __init__(self, root: Path, *, tunnel: bool = True) -> None:
+        self.root = root
+        self.tunnel = tunnel
+        self.lines: queue.Queue[str] = queue.Queue()
+        self._process: subprocess.Popen[str] | None = None
+        self._stop_requested_at: float | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    @property
+    def stopping(self) -> bool:
+        return self.running and self._stop_requested_at is not None
+
+    def start(self) -> None:
+        if self.running:
+            return
+        command = [console_python(), "-m", "portable_cli_mcp.cli", "--root", str(self.root),
+                   "serve", "--stop-with-stdin", "--port", str(free_port())]
+        if self.tunnel:
+            command.append("--tunnel")
+        self._stop_requested_at = None
+        self._process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            # One hidden console for the whole process tree; no windows flash up.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        threading.Thread(target=self._read, args=(self._process,), daemon=True).start()
+
+    def _read(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None and process.stdin is not None
+        with process.stdout:
+            for line in process.stdout:
+                self.lines.put(line.rstrip("\r\n"))
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+
+    def request_stop(self) -> None:
+        """Ask for a clean shutdown; `running` turns false when it is done."""
+        if self.running and self._stop_requested_at is None:
+            assert self._process is not None and self._process.stdin is not None
+            self._stop_requested_at = time.monotonic()
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass  # It is exiting already.
+
+    def kill_if_stuck(self) -> bool:
+        """Guardians still reap the CLIs when the server itself is killed."""
+        if self.stopping and time.monotonic() - self._stop_requested_at > STOP_TIMEOUT_SECONDS:
+            assert self._process is not None
+            self._process.kill()
+            return True
+        return False
+
+
+def describe(line: str) -> tuple[str | None, str]:
+    """Turn one line of server output into (new state, text for the log)."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        event = None
+    state = event.get("state") if isinstance(event, dict) else None
+    if state == "serving":
+        tools = "、".join(event.get("tools") or ()) or "なし（verify を実行してください）"
+        return "serving", f"公開しました: {event.get('public_mcp_url') or event.get('address')}\n使えるツール: {tools}"
+    if state == "stopped":
+        return "stopped", "終了処理が完了しました。"
+    return None, line
+
+
+class App:
+    COLORS = {"停止中": "#6b7280", "起動中…": "#b45309", "動作中": "#15803d", "終了中…": "#b45309", "エラー": "#b91c1c"}
+
+    def __init__(self, window, server: ServerProcess) -> None:
+        import tkinter as tk
+        from tkinter import scrolledtext, ttk
+
+        self.window = window
+        self.server = server
+        self.serving = False
+        self.closing = False
+        self.was_running = False
+
+        window.title("Portable CLI コネクター")
+        window.minsize(460, 300)
+        frame = ttk.Frame(window, padding=14)
+        frame.pack(fill="both", expand=True)
+        self.status = tk.Label(frame, font=("", 16, "bold"), anchor="w")
+        self.status.pack(fill="x")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=10)
+        self.start_button = ttk.Button(buttons, text="起動", command=self.start)
+        self.stop_button = ttk.Button(buttons, text="終了", command=self.stop)
+        for button in (self.start_button, self.stop_button):
+            button.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
+        self.log = scrolledtext.ScrolledText(frame, height=10, width=64, wrap="word", state="disabled")
+        self.log.pack(fill="both", expand=True)
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        self.show("停止中")
+        self.poll()
+
+    def show(self, text: str) -> None:
+        self.status.configure(text=text, fg=self.COLORS[text])
+        running = self.server.running
+        self.start_button.configure(state="disabled" if running or self.closing else "normal")
+        self.stop_button.configure(state="normal" if running and not self.server.stopping else "disabled")
+
+    def write(self, text: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def start(self) -> None:
+        self.serving = False
+        try:
+            self.server.start()
+        except OSError as exc:
+            self.write(f"起動できませんでした: {exc}")
+            self.show("エラー")
+            return
+        self.was_running = True
+        self.write("起動しています。1分ほどかかることがあります。")
+        self.show("起動中…")
+
+    def stop(self) -> None:
+        self.server.request_stop()
+        if self.server.running:
+            self.write("終了しています。")
+            self.show("終了中…")
+
+    def close(self) -> None:
+        self.closing = True
+        self.stop()
+        if not self.server.running:
+            self.window.destroy()
+
+    def drain(self) -> None:
+        while True:
+            try:
+                line = self.server.lines.get_nowait()
+            except queue.Empty:
+                return
+            state, text = describe(line)
+            self.write(text)
+            if state == "serving" and not self.server.stopping:
+                self.serving = True
+                self.show("動作中")
+
+    def poll(self) -> None:
+        # Read this before draining, so the last lines of a finished run are shown.
+        running = self.server.running
+        self.drain()
+        if self.server.kill_if_stuck():
+            self.write("時間内に終了しなかったため、強制終了しました。")
+        if self.was_running and not running:
+            self.was_running = False
+            asked = self.server._stop_requested_at is not None
+            if asked:
+                self.write("USBを取り外せます。")
+            self.show("停止中" if asked else "エラー")
+            if self.closing:
+                self.window.destroy()
+                return
+        self.window.after(200, self.poll)
+
+
+def main(root: Path) -> None:
+    import tkinter as tk
+
+    window = tk.Tk()
+    App(window, ServerProcess(root))
+    window.mainloop()

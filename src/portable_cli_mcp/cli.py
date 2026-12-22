@@ -7,8 +7,11 @@ import dataclasses
 import getpass
 import asyncio
 import json
+import os
 import sqlite3
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
@@ -47,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--public-url", help="HTTPS origin of the tunnel (https://host); enables OAuth for Claude on the web")
     serve.add_argument("--tunnel", action="store_true",
                        help="Open the ngrok tunnel from config/runtime.json once the server is ready")
+    serve.add_argument("--stop-with-stdin", action="store_true",
+                       help="Shut down when standard input closes (used by the start/stop window)")
     issue = commands.add_parser("token-issue", help="Issue a scoped bearer token (shown once)")
     issue.add_argument("--scope", action="append", required=True, help="Capability scope; repeat as needed")
     issue.add_argument("--ttl", type=int, help="Lifetime in seconds (60..31536000)")
@@ -196,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
             return 0 if changed else 2
         if args.command == "serve":
-            asyncio.run(_serve(runtime, args.host, args.port, args.public_url, use_tunnel=args.tunnel))
+            asyncio.run(_serve(runtime, args.host, args.port, args.public_url, use_tunnel=args.tunnel,
+                               stop_with_stdin=args.stop_with_stdin))
             return 0
         report = runtime.status() if args.command == "status" else runtime.health()
         report.update({
@@ -219,8 +225,32 @@ async def _verify(runtime: Runtime, provider: str, capability: str, timeout: flo
         await runtime.stop()
 
 
+def _on_stdin_closed(callback: Callable[[], object]) -> None:
+    """Call back once the process that holds the other end of stdin closes it or dies."""
+    # Child processes must not inherit a pipe that is being read: on Windows they
+    # would hang on it while starting. They get the null device instead.
+    pipe = os.dup(0)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+
+    def watch() -> None:
+        try:
+            while os.read(pipe, 4096):
+                pass
+        except OSError:
+            pass
+        try:
+            callback()
+        except RuntimeError:
+            pass  # The event loop has already closed.
+
+    threading.Thread(target=watch, name="stdin-watch", daemon=True).start()
+
+
 async def _serve(
     runtime: Runtime, host: str, port: int, public_url: str | None = None, *, use_tunnel: bool = False,
+    stop_with_stdin: bool = False,
 ) -> None:
     import signal
     from .gateway import MCPGatewayService
@@ -245,6 +275,8 @@ async def _serve(
             loop.add_signal_handler(sig, stopped.set)
         except (NotImplementedError, RuntimeError):
             pass
+    if stop_with_stdin:
+        _on_stdin_closed(lambda: loop.call_soon_threadsafe(stopped.set))
     await runtime.start()
     gateway = MCPGatewayService(runtime.capabilities, runtime.bridge,
                                 lambda token, scope: runtime.token_broker.authorize(token, scope)

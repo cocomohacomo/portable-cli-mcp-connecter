@@ -113,7 +113,7 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 ### Claude WebからのOAuth接続
 
-最初から最後までの手順は [Claude Webから呼び出すための設定手順](docs/CLAUDE_WEB_SETUP.md) にあります。ここでは個々のコマンドを説明します。
+最初から最後までの手順は [Claude Webから呼び出すための設定手順](docs/CLAUDE_WEB_SETUP.md) にあります。ここでは個々のコマンドを説明します。 起動と終了だけなら、`PortableCLI.pyw` をダブルクリックして開くウィンドウでもできます。
 
 Claude Webのカスタムコネクターから接続する場合は、公開URLを指定して `serve` を起動します。指定しない限りOAuthは無効で、従来どおりローカル専用です。
 
