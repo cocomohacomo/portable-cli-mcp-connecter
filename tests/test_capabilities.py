@@ -90,3 +90,46 @@ class CapabilityRegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BehavioralEvidenceTests(unittest.TestCase):
+    def test_records_runtime_success_only_for_available_capabilities(self):
+        registry = CapabilityRegistry()
+        provider = ProviderCapabilities(
+            provider_id="fake", provider_version="1", adapter_version="test",
+            primary_interface="fake-native",
+            capabilities=(Capability("session.send", "Send", status=CapabilityStatus.AVAILABLE),),
+        )
+        registry.register(provider)
+        updated = registry.record_behavioral_verification(
+            "fake", "session.send", success=True, evidence="invoke:session.send:request_id=r1"
+        )
+        self.assertEqual(updated.get("session.send").status, CapabilityStatus.AVAILABLE)
+        self.assertIn(
+            "runtime-success:invoke:session.send:request_id=r1",
+            updated.get("session.send").evidence,
+        )
+
+    def test_does_not_promote_unknown_capability(self):
+        registry = CapabilityRegistry()
+        registry.register(ProviderCapabilities(
+            provider_id="fake", provider_version="1", adapter_version="test",
+            primary_interface="fake-native",
+            capabilities=(Capability("session.send", "Send", status=CapabilityStatus.UNKNOWN),),
+        ))
+        with self.assertRaises(CapabilityUnavailable):
+            registry.record_behavioral_verification(
+                "fake", "session.send", success=True, evidence="invoke:r1"
+            )
+
+    def test_rejects_oversized_evidence(self):
+        registry = CapabilityRegistry()
+        registry.register(ProviderCapabilities(
+            provider_id="fake", provider_version="1", adapter_version="test",
+            primary_interface="fake-native",
+            capabilities=(Capability("session.send", "Send", status=CapabilityStatus.AVAILABLE),),
+        ))
+        with self.assertRaises(CapabilityError):
+            registry.record_behavioral_verification(
+                "fake", "session.send", success=True, evidence="x" * 513
+            )

@@ -135,5 +135,51 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.capabilities.list_providers(), ())
 
 
+    async def test_successful_invoke_records_operation_evidence(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter())
+        await host.invoke("fake", AdapterRequest("r-evidence", "session.send"))
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertIn(
+            "runtime-success:invoke:session.send:request_id=r-evidence",
+            capability.evidence,
+        )
+        await host.close()
+
+    async def test_completed_stream_records_operation_evidence(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter())
+        events = [event async for event in host.stream(
+            "fake", AdapterRequest("r-stream-evidence", "session.send")
+        )]
+        self.assertEqual(events[-1].event_type, "completed")
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertIn(
+            "runtime-success:stream:session.send:request_id=r-stream-evidence",
+            capability.evidence,
+        )
+        await host.close()
+
+    async def test_evidence_store_failure_does_not_fail_completed_invoke(self):
+        class FailAfterStartupStore:
+            def __init__(self):
+                self.calls = 0
+
+            def save_capability_manifest(self, manifest):
+                self.calls += 1
+                if self.calls > 1:
+                    raise OSError("disk unavailable")
+
+        host = AdapterHost(store=FailAfterStartupStore())
+        await host.start_adapter(FakeAdapter())
+        result = await host.invoke("fake", AdapterRequest("r-store-failure", "session.send"))
+        self.assertEqual(result.status, "succeeded")
+        self.assertIn(
+            "runtime-success:invoke:session.send:request_id=r-store-failure",
+            host.capabilities.resolve("fake", "session.send").evidence,
+        )
+        await host.close()
+
+
 if __name__ == "__main__":
     unittest.main()

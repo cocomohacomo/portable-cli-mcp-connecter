@@ -6,7 +6,7 @@ the installed CLI/SDK version.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import json
@@ -204,6 +204,42 @@ class CapabilityRegistry:
                 f"{provider_id}.{capability_id} status is {capability.status.value}"
             )
         return capability
+
+    def record_behavioral_verification(
+        self, provider_id: str, capability_id: str, *, success: bool, evidence: str
+    ) -> ProviderCapabilities:
+        """Append bounded, non-secret evidence for an observed native operation.
+
+        This records evidence only for a capability already declared AVAILABLE;
+        runtime success must never promote UNKNOWN/PARTIAL support to executable.
+        """
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise CapabilityError("behavioral evidence must be a non-empty string")
+        if len(evidence) > 512:
+            raise CapabilityError("behavioral evidence must be at most 512 characters")
+        with self._lock:
+            provider = self.get_provider(provider_id)
+            capability = provider.get(capability_id)
+            if capability is None:
+                raise CapabilityUnavailable(f"{provider_id}.{capability_id} is not declared")
+            if capability.status is not CapabilityStatus.AVAILABLE:
+                raise CapabilityUnavailable(
+                    f"{provider_id}.{capability_id} is not declared AVAILABLE"
+                )
+            marker = ("runtime-success:" if success else "runtime-failure:") + evidence
+            evidence_items = capability.evidence
+            if marker not in evidence_items:
+                evidence_items = (*evidence_items, marker)[-100:]
+            updated_capability = replace(capability, evidence=evidence_items)
+            updated_provider = replace(
+                provider,
+                capabilities=tuple(
+                    updated_capability if item.capability_id == capability_id else item
+                    for item in provider.capabilities
+                ),
+            )
+            self._providers[provider_id] = updated_provider
+            return updated_provider
 
     def snapshot(self) -> dict[str, Any]:
         return {"schema_version": 1, "providers": [p.to_dict() for p in self.list_providers()]}
