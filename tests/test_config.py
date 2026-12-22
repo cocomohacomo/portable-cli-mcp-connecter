@@ -44,7 +44,9 @@ class ConfigTests(unittest.TestCase):
             {"max_turns": 0},
             {"setting_sources": ["host-global"]},
             {"approval_timeout": float("inf")},
+            {"approval_timeout": 10 ** 1000},
             {"max_budget_usd": 0},
+            {"max_budget_usd": 10 ** 1000},
             {"allowed_tools": "Bash"},
         )
         for options in invalid_claude:
