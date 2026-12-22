@@ -175,6 +175,12 @@ class ACPStdioClient:
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except asyncio.CancelledError:
             raise
+        except NotImplementedError:
+            try:
+                await self._write({"jsonrpc": "2.0", "id": request_id,
+                                   "error": {"code": -32601, "message": "Unsupported ACP client method"}})
+            except BaseException:
+                pass
         except PermissionError:
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id,
@@ -500,6 +506,8 @@ class AntigravityACPAdapter:
         if method == "fs/write_text_file":
             return await self._write_text_file(params)
         if method.startswith("terminal/"):
+            if method not in {"terminal/create", "terminal/output", "terminal/wait_for_exit", "terminal/kill", "terminal/release"}:
+                raise NotImplementedError(method)
             return await self._terminal_request(method, params)
         if method == "session/request_permission":
             if self.approval_broker is None:
@@ -539,7 +547,7 @@ class AntigravityACPAdapter:
             ):
                 return {"action": "decline"}
             return {"action": "accept", "content": content}
-        return {"outcome": "cancelled"}
+        raise NotImplementedError(method)
 
     @staticmethod
     def _valid_form_content(schema: Any, content: Any) -> bool:
