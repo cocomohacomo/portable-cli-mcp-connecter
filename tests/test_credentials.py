@@ -94,8 +94,12 @@ class HostCredentialLifecycleTests(unittest.TestCase):
             root = Path(tmp)
             initialize_layout(root)
             output = io.StringIO()
-            with patch("portable_cli_mcp.cli._prompt_secret",
-                       side_effect=["first-secret", "first-secret"]), patch("sys.stdout", output):
+            tty_stdin = io.StringIO("")
+            tty_stdin.isatty = lambda: True
+            with patch("portable_cli_mcp.cli.sys.stdin", tty_stdin), patch(
+                "portable_cli_mcp.cli.getpass.getpass",
+                side_effect=["first-secret", "first-secret"],
+            ), patch("sys.stdout", output):
                 self.assertEqual(main(["--root", str(root), "credential-set", "docs-token"]), 0)
             self.assertNotIn("first-secret", output.getvalue())
             self.assertTrue(self.credentials.exists("mcp", "docs-token"))
@@ -106,8 +110,12 @@ class HostCredentialLifecycleTests(unittest.TestCase):
             self.assertTrue(json.loads(output.getvalue())["exists"])
             self.assertNotIn("first-secret", output.getvalue())
 
-            with patch("portable_cli_mcp.cli._prompt_secret",
-                       side_effect=["second-secret", "second-secret"]), patch("sys.stdout", io.StringIO()):
+            tty_stdin = io.StringIO("")
+            tty_stdin.isatty = lambda: True
+            with patch("portable_cli_mcp.cli.sys.stdin", tty_stdin), patch(
+                "portable_cli_mcp.cli.getpass.getpass",
+                side_effect=["second-secret", "second-secret"],
+            ), patch("sys.stdout", io.StringIO()):
                 self.assertEqual(main(["--root", str(root), "credential-rotate", "docs-token"]), 0)
             self.assertEqual(self.credentials.get("mcp", "docs-token"), "second-secret")
 
@@ -129,8 +137,12 @@ class HostCredentialLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             initialize_layout(root)
-            with patch("portable_cli_mcp.cli._prompt_secret",
-                       side_effect=["secret-one", "secret-two"]), patch("sys.stderr", io.StringIO()):
+            tty_stdin = io.StringIO("")
+            tty_stdin.isatty = lambda: True
+            with patch("portable_cli_mcp.cli.sys.stdin", tty_stdin), patch(
+                "portable_cli_mcp.cli.getpass.getpass",
+                side_effect=["secret-one", "secret-two"],
+            ), patch("sys.stderr", io.StringIO()):
                 self.assertEqual(main(["--root", str(root), "credential-set", "docs-token"]), 2)
             self.assertFalse(self.credentials.exists("mcp", "docs-token"))
 
