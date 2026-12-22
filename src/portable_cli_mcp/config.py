@@ -68,7 +68,12 @@ class RuntimeConfig:
             if not isinstance(options, dict):
                 raise ConfigError(f"worker {provider!r} options must be an object")
             allowed_options = {
-                "claude": {"cwd", "permission_mode", "model", "max_turns", "hooks"},
+                "claude": {
+                    "cwd", "permission_mode", "model", "max_turns", "hooks",
+                    "approval_timeout", "allowed_tools", "disallowed_tools",
+                    "mcp_servers", "setting_sources", "system_prompt", "add_dirs",
+                    "max_budget_usd", "fallback_model",
+                },
                 "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
             }[provider]
             unknown_options = set(options) - allowed_options

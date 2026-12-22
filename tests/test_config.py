@@ -7,6 +7,34 @@ from portable_cli_mcp.config import ConfigError, RuntimeConfig, atomic_write_jso
 
 
 class ConfigTests(unittest.TestCase):
+    def test_validates_extended_claude_sdk_options_without_allowing_secrets(self):
+        from portable_cli_mcp.config import RuntimeConfig, ConfigError
+        config = RuntimeConfig.from_mapping({
+            "workers": {
+                "claude": {
+                    "options": {
+                        "approval_timeout": 90,
+                        "allowed_tools": ["Read", "Bash"],
+                        "disallowed_tools": ["Write"],
+                        "mcp_servers": {"docs": {"type": "http", "url": "https://example.invalid/mcp"}},
+                        "setting_sources": ["user", "project"],
+                        "system_prompt": "Follow the project policy",
+                        "add_dirs": ["./docs"],
+                        "max_budget_usd": 2.5,
+                        "fallback_model": "claude-fallback",
+                    }
+                }
+            }
+        })
+        self.assertIn("claude", config.workers)
+        with self.assertRaises(ConfigError):
+            RuntimeConfig.from_mapping({
+                "workers": {"claude": {"options": {"mcp_servers": {
+                    "private": {"type": "http", "url": "https://example.invalid/mcp",
+                                "authorization": "Bearer secret"}
+                }}}}
+            })
+
     def test_rejects_path_escape_and_shell_string(self):
         with self.assertRaises(ConfigError):
             RuntimeConfig.from_mapping({"data_dir": "../outside"})
