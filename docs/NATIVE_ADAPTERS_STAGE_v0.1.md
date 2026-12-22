@@ -13,13 +13,19 @@ The native adapters use the official Claude Agent SDK and Antigravity ACP interf
 - SDK can-use-tool is wired to the shared durable ApprovalBroker. A permission request is persisted with provider/request correlation and redacted details. Missing broker, timeout or deny means PermissionResultDeny.
 - Declarative PreToolUse deny rules are converted to SDK HookMatcher callbacks. Arbitrary Python callbacks are never accepted from portable JSON config.
 - `setting_sources` is always passed explicitly (default `[]`) and `strict_mcp_config=True` is always enabled, preventing ambient host settings and undeclared host MCP servers from entering a portable session.
-- bypassPermissions is rejected. Authenticated remote MCP server configs remain unavailable until host-bound credential injection is implemented.
+- bypassPermissions is rejected. Remote MCP authentication is supported only through non-secret `auth_ref` references; raw headers, environment blocks, URL userinfo, and embedded secrets are rejected. The optional `keyring` extra is required when using `auth_ref`. Trusted host stores are limited to Windows Credential Manager and Linux Secret Service/KWallet; macOS is unsupported.
 - Native custom tool registration, full hook event coverage, settings mutation APIs beyond the exposed public controls, and live CLI authentication tests remain open.
 
 Install the optional SDK dependency with:
 
 ```bash
 python -m pip install -e ".[claude]"
+```
+
+For remote MCP credentials resolved from the host OS secure store, install the additional keyring extra:
+
+```bash
+python -m pip install -e ".[claude,keyring]"
 ```
 
 ## Google Antigravity / ACP
