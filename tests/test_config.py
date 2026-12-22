@@ -16,7 +16,10 @@ class ConfigTests(unittest.TestCase):
                         "approval_timeout": 90,
                         "allowed_tools": ["Read", "Bash"],
                         "disallowed_tools": ["Write"],
-                        "mcp_servers": {"docs": {"type": "http", "url": "https://example.invalid/mcp"}},
+                        "mcp_servers": {"docs": {
+                            "type": "http", "url": "https://example.invalid/mcp",
+                            "auth_ref": "docs-token",
+                        }},
                         "setting_sources": ["user", "project"],
                         "system_prompt": "Follow the project policy",
                         "add_dirs": ["./docs"],
