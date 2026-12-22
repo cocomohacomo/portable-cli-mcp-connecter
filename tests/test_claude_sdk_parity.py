@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from portable_cli_mcp.adapter import AdapterRequest
+from portable_cli_mcp.adapter import AdapterError, AdapterRequest
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
 from portable_cli_mcp.security import ApprovalBroker
 
@@ -152,7 +152,7 @@ class ClaudeParityTests(unittest.TestCase):
                 "auth_ref": "missing-token",
             }},
         )
-        with self.assertRaises(Exception):
+        with self.assertRaises(AdapterError):
             missing._options_kwargs()
 
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
