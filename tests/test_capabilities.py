@@ -81,6 +81,45 @@ class CapabilityRegistryTests(unittest.TestCase):
             with self.assertRaises(CapabilityUnavailable):
                 restored.resolve("claude", "session.send")
 
+    def test_behavioral_verification_promotes_only_the_verified_capability(self):
+        registry = CapabilityRegistry()
+        registry.register(ProviderCapabilities(
+            "claude", "2.x", "0.2", "agent-sdk",
+            (
+                Capability("session.send", "Send", status=CapabilityStatus.UNKNOWN),
+                Capability("session.fork", "Fork", status=CapabilityStatus.UNKNOWN),
+            ),
+        ))
+        verified = registry.record_behavioral_verification(
+            "claude", "session.send", success=True, evidence="fake-sdk-send-contract-test"
+        )
+        self.assertEqual(verified.status, CapabilityStatus.AVAILABLE)
+        self.assertTrue(registry.resolve("claude", "session.send").executable)
+        with self.assertRaises(CapabilityUnavailable):
+            registry.resolve("claude", "session.fork")
+
+    def test_failed_behavioral_verification_is_unavailable_and_records_reason(self):
+        registry = CapabilityRegistry()
+        registry.register(provider(CapabilityStatus.UNKNOWN))
+        item = registry.record_behavioral_verification(
+            "claude", "session.send", success=False,
+            evidence="provider-operation-timeout", limitation="operation timed out during probe",
+        )
+        self.assertEqual(item.status, CapabilityStatus.UNAVAILABLE)
+        self.assertIn("operation timed out during probe", item.limitations)
+        with self.assertRaises(CapabilityUnavailable):
+            registry.resolve("claude", "session.send")
+
+    def test_behavioral_verification_requires_evidence_and_boolean_result(self):
+        registry = CapabilityRegistry()
+        registry.register(provider(CapabilityStatus.UNKNOWN))
+        for kwargs in (
+            {"success": True, "evidence": ""},
+            {"success": 1, "evidence": "probe"},
+        ):
+            with self.assertRaises(CapabilityError):
+                registry.record_behavioral_verification("claude", "session.send", **kwargs)
+
     def test_schema_is_detached_from_caller_mutation(self):
         schema = {"type": "object"}
         item = Capability("session.send", "Send", input_schema=schema)
