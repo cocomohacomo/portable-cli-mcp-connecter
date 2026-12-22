@@ -85,7 +85,9 @@ class ServerProcessTests(unittest.TestCase):
         self.assertEqual(window.stdout.readline().strip(), b"up")
         window.kill()
         # A backup is the last thing a clean shutdown writes.
-        self.wait(lambda: any((self.root / "backups").iterdir()))
+        # Its temporary file has another name and is still open.
+        self.wait(lambda: any((self.root / "backups").glob("runtime-*.sqlite3")))
+        self.wait(lambda: not takeover.is_running(self.root / "data"))
 
     def test_port_and_interpreter(self):
         import socket
