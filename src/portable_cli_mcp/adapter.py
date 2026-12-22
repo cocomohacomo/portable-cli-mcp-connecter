@@ -222,9 +222,9 @@ class AdapterHost:
                     if event.sequence <= previous_sequence:
                         raise AdapterError("Adapter event sequence must be strictly increasing")
                     previous_sequence = event.sequence
-                    yield event
                     if event.event_type == "completed":
                         self._record_behavioral_success(provider_id, request, "stream")
+                    yield event
             if request.timeout_seconds is None:
                 async for event in consume():
                     yield event
