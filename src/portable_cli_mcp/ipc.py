@@ -167,12 +167,13 @@ class AuthenticatedIPCServer:
             task.cancel()
 
         if client_tasks:
-            done, pending = await asyncio.wait(client_tasks, timeout=5.0)
+            _, pending = await asyncio.wait(client_tasks, timeout=5.0)
             if pending:
-                # A misbehaving callback must not make shutdown unbounded.
+                # A cancellation-resistant callback must not make shutdown unbounded.
+                # Keep these tasks tracked; their _client finally blocks discard them
+                # if they eventually exit. The listener and writers are still closed.
                 for task in pending:
                     task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
 
         if server is not None:
             await asyncio.wait_for(server.wait_closed(), timeout=5.0)
