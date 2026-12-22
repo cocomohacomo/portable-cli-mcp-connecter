@@ -65,6 +65,43 @@ class AdapterHostTests(unittest.IsolatedAsyncioTestCase):
             await host.invoke("fake", AdapterRequest("r1", "session.send"))
         await host.close()
 
+    async def test_successful_invoke_records_operation_level_evidence(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter())
+        await host.invoke("fake", AdapterRequest("r-evidence", "session.send"))
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertTrue(any(
+            "behavioral-verification:invoke:session.send:request_id=r-evidence" in item
+            for item in capability.evidence
+        ))
+        await host.close()
+
+    async def test_non_successful_invoke_does_not_record_success_evidence(self):
+        class RejectedAdapter(FakeAdapter):
+            async def invoke(self, request):
+                return AdapterResult(request.request_id, "failed")
+
+        host = AdapterHost()
+        await host.start_adapter(RejectedAdapter())
+        await host.invoke("fake", AdapterRequest("r-failed", "session.send"))
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertFalse(any("behavioral-verification:invoke:" in item for item in capability.evidence))
+        await host.close()
+
+    async def test_completed_stream_records_operation_level_evidence(self):
+        host = AdapterHost()
+        await host.start_adapter(FakeAdapter())
+        events = [event async for event in host.stream(
+            "fake", AdapterRequest("r-stream-evidence", "session.send")
+        )]
+        self.assertEqual(len(events), 2)
+        capability = host.capabilities.resolve("fake", "session.send")
+        self.assertTrue(any(
+            "behavioral-verification:stream:session.send:request_id=r-stream-evidence" in item
+            for item in capability.evidence
+        ))
+        await host.close()
+
     async def test_stream_enforces_monotonic_sequence(self):
         host = AdapterHost()
         await host.start_adapter(FakeAdapter())
