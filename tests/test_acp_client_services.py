@@ -37,7 +37,7 @@ class ACPClientServiceTests(unittest.TestCase):
                 result = await adapter.invoke(AdapterRequest(
                     "request-1", "session.new", {"cwd": "."}
                 ))
-                self.assertEqual(result.session_id, "session-1")
+                self.assertEqual(result.provider_session_id, "session-1")
                 self.assertEqual(adapter.client.calls[0][0], "session/new")
                 self.assertEqual(adapter.client.calls[0][1]["cwd"], str(Path(tmp).resolve()))
 
