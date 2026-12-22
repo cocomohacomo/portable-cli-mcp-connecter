@@ -226,14 +226,16 @@ class AdapterHost:
             if not health.ready:
                 raise AdapterUnavailable(f"{provider_id} is not ready")
             previous_sequence = -1
+            last_event_type: str | None = None
             async def consume():
-                nonlocal previous_sequence
+                nonlocal previous_sequence, last_event_type
                 async for event in adapter.stream(request):
                     if not isinstance(event, AdapterEvent):
                         raise AdapterError("Adapter stream yielded a non-AdapterEvent value")
                     if event.sequence <= previous_sequence:
                         raise AdapterError("Adapter event sequence must be strictly increasing")
                     previous_sequence = event.sequence
+                    last_event_type = event.event_type
                     yield event
             if request.timeout_seconds is None:
                 async for event in consume():
@@ -242,12 +244,13 @@ class AdapterHost:
                 async with asyncio.timeout(request.timeout_seconds):
                     async for event in consume():
                         yield event
-            # Reaching the end of the provider stream without an exception is
-            # the completion boundary. Cancellation, timeout, and malformed
-            # events never reach this point and cannot promote the capability.
-            self._record_behavioral_success(
-                provider_id, request, evidence_kind="stream"
-            )
+            # Only the explicit terminal completion event is evidence.
+            # A generator ending without that contract (or ending in an error)
+            # must not make a capability appear verified.
+            if last_event_type == "completed":
+                self._record_behavioral_success(
+                    provider_id, request, evidence_kind="stream"
+                )
 
     async def cancel(self, provider_id: str, request_id: str) -> bool:
         if self._closed:
