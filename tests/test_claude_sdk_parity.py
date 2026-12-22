@@ -116,6 +116,14 @@ class ClaudeParityTests(unittest.TestCase):
         self.assertIs(callback.__self__, adapter)
         self.assertIs(callback.__func__, ClaudeAgentSDKAdapter._permission_callback)
 
+    def test_sdk_options_isolate_host_settings_and_mcp_servers(self):
+        adapter = ClaudeAgentSDKAdapter()
+        options = adapter._options_kwargs()
+        self.assertEqual(options["setting_sources"], [])
+        self.assertIs(options["strict_mcp_config"], True)
+        configured = ClaudeAgentSDKAdapter(setting_sources=["project"])
+        self.assertEqual(configured._options_kwargs()["setting_sources"], ["project"])
+
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
         with self.assertRaises(ValueError):
             ClaudeAgentSDKAdapter(mcp_servers={
