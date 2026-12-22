@@ -98,6 +98,9 @@ USBを挿し、`cd F:\pcmc` の後に手順5だけを実行します。終了は
 | 表示 | 対応 |
 |---|---|
 | `verified: false` で `auth_required` や `Not logged in` | そのCLIを直接起動してログインし直す |
+| Antigravityで `auth_required` が続く | `.\portable-runtime\bin\agy.exe acp --login` でログインする |
+| `Errno 10048` | 8765番ポートを別のプログラムが使用中。`serve --tunnel --port 18765` のように番号を変える |
+| `Invalid control character` や `Cannot read ... runtime.json` | 表示された行のJSONを直す。文字列の途中の改行や、閉じ忘れた `"` が原因のことが多い |
 | `ngrok is not signed in on this PC` | 手順2のトークン登録を行う |
 | `ERR_NGROK_334` | 同じURLを使っている別のngrokを終了する |
 | `did not reach this server` | `public_url` が自分の固定ドメインと一致しているか確認する |
