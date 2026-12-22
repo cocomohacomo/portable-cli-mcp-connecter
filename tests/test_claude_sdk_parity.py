@@ -124,6 +124,37 @@ class ClaudeParityTests(unittest.TestCase):
         configured = ClaudeAgentSDKAdapter(setting_sources=["project"])
         self.assertEqual(configured._options_kwargs()["setting_sources"], ["project"])
 
+    def test_remote_mcp_credential_reference_resolves_only_at_runtime(self):
+        class Credentials:
+            def __init__(self, value): self.value = value
+            def get(self, provider, credential_id):
+                self.last = (provider, credential_id)
+                return self.value
+        credentials = Credentials("host-secret")
+        adapter = ClaudeAgentSDKAdapter(
+            credential_broker=credentials,
+            mcp_servers={"docs": {
+                "type": "http", "url": "https://example.invalid/mcp",
+                "auth_ref": "docs-token",
+            }},
+        )
+        options = adapter._options_kwargs()
+        self.assertEqual(credentials.last, ("mcp", "docs-token"))
+        self.assertEqual(
+            options["mcp_servers"]["docs"]["headers"]["Authorization"],
+            "Bearer host-secret",
+        )
+        self.assertNotIn("host-secret", repr(adapter.mcp_servers))
+        missing = ClaudeAgentSDKAdapter(
+            credential_broker=Credentials(None),
+            mcp_servers={"docs": {
+                "type": "http", "url": "https://example.invalid/mcp",
+                "auth_ref": "missing-token",
+            }},
+        )
+        with self.assertRaises(Exception):
+            missing._options_kwargs()
+
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
         with self.assertRaises(ValueError):
             ClaudeAgentSDKAdapter(mcp_servers={
