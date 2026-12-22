@@ -57,7 +57,7 @@ class ACPClientServiceTests(unittest.TestCase):
         async def run():
             with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
                 root = Path(tmp)
-                (root / "sample.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+                (root / "sample.txt").write_bytes(b"one\ntwo\nthree\n")
                 broker = FakeApprovalBroker()
                 adapter = AntigravityACPAdapter(workspace=tmp, approval_broker=broker)
                 self.assertEqual((await adapter._read_text_file({"path": "sample.txt", "line": 2}))["content"], "two\n")
