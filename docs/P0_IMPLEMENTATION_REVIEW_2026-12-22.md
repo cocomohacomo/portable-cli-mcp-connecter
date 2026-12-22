@@ -46,7 +46,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 2. An SSE keepalive byte literal contained escaped backslash characters instead of actual CR/LF bytes. Corrected.
 3. MCP tool schemas exposed internal bridge envelope fields (request_id, nested arguments). Tool schemas now expose provider-native input schemas; the HTTP adapter creates the durable envelope internally.
 4. The modern protocol profile initially lacked discovery, subscription acknowledgement and schema-declared parameter-header validation. These are now implemented and covered by focused tests.
-5. Six Ubuntu/Windows matrix jobs occupied available concurrent slots while macOS cells remained queued. The workflow now runs a dedicated macOS matrix first, gates Ubuntu/Windows on its completion, uses per-matrix-cell concurrency keys, and uses !cancelled() so superseded downstream jobs do not keep consuming slots. A workflow-wide lock was removed so a new Mac-first run can start while stale jobs drain.
+5. Six Ubuntu/Windows matrix jobs occupied available concurrent slots while macOS cells remained queued. The workflow now runs a dedicated macOS matrix first, gates Ubuntu/Windows on its completion, uses per-matrix-cell concurrency keys, and requires the macOS matrix result to be success or failure (not cancelled) before downstream jobs start, and uses !cancelled() to honor workflow cancellation. A workflow-wide lock was removed so a new Mac-first run can start while stale jobs drain.
 
 ## Remaining acceptance gates
 
