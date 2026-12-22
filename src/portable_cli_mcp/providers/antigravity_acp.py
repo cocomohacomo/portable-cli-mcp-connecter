@@ -124,9 +124,7 @@ class ACPStdioClient:
                         continue
                     if message.get("method") == "$/cancel_request":
                         request_id = (message.get("params") or {}).get("requestId")
-                        pending = self._server_request_tasks_by_id.get(request_id)
-                        if pending is not None and not pending.done():
-                            pending.cancel()
+                        self._cancel_server_request(request_id)
                         continue
                     try:
                         self._notifications.put_nowait(message)
@@ -142,6 +140,13 @@ class ACPStdioClient:
             for future in tuple(self._pending.values()):
                 if not future.done():
                     future.set_exception(ACPProtocolError("ACP process closed"))
+
+    def _cancel_server_request(self, request_id: Any) -> bool:
+        pending = self._server_request_tasks_by_id.get(request_id)
+        if pending is None or pending.done():
+            return False
+        pending.cancel()
+        return True
 
     def _server_request_done(self, request_id: Any, task: asyncio.Task) -> None:
         self._server_request_tasks.discard(task)
