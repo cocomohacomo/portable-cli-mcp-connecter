@@ -30,6 +30,21 @@
 - **Tunnel requirements**: terminate TLS and preserve the original `Host` header. If `Host` is rewritten to loopback, the OAuth routes return 404 and only locally issued tokens could authenticate.
 - If a refresh response is lost in transit, the client's retry counts as reuse and the connection must be approved again.
 
+## ngrok tunnel
+
+`serve --tunnel` runs the ngrok agent described by `tunnel` in `config/runtime.json` (`tunnel.py`).
+
+- **Order**: the agent starts after the server listens and stops before it closes. `serving` is printed only after the public URL has returned this server's own OAuth metadata, which also proves that `Host` is preserved. If the agent is lost after three restarts, `serve` stops with an error.
+- **Process**: the agent runs under the Guardian, so it ends with this process even after a crash.
+- **Authtoken**: stays in ngrok's configuration file on the host. It is not accepted in `runtime.json`, and errors quote only the `ERR_NGROK_*` code because ngrok's log can contain it. The log is kept in a host temporary directory and deleted on stop.
+- **Inspector**: ngrok's local web page and request database are disabled, since they would expose access tokens and prompts.
+- **Limits**: public requests without a valid access token are limited to 30 per minute per client address and 300 in total. Requests with a valid token are not limited by this. ngrok still counts rejected requests towards its monthly quota.
+- **Origin**: the public host accepts no `Origin`, its own origin, or `https://claude.ai`.
+
+## Long runs
+
+Claude on the web ends a tool call after 240 seconds. `session.send` therefore waits 180 seconds at most, then returns a `run_id` while the run continues. `run.result` reads the ledger, needs the same scope as `session.send`, and never calls the provider. At most 8 runs are active at once; Claude CLI runs are executed one after another.
+
 ## Host credential lifecycle
 
 Install the optional keyring integration before managing remote MCP credentials:
@@ -63,4 +78,4 @@ portable-cli-mcp --root ./portable-runtime approval-decide APPROVAL_ID --allow
 portable-cli-mcp --root ./portable-runtime approval-decide APPROVAL_ID
 ```
 
-The endpoint intentionally rejects non-loopback bind addresses. Public host names are served only with `--public-url` (see above). A tunnel must terminate behind equivalent authentication and must not be enabled until its lifecycle, origin policy and revocation behavior are implemented and tested.
+The endpoint intentionally rejects non-loopback bind addresses. Public host names are served only with `--public-url` (see above). A tunnel not started by `serve --tunnel` must preserve `Host` and terminate TLS.

@@ -1,0 +1,88 @@
+# Claude Webから呼び出すための設定手順（Windows）
+
+USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエージェントとして呼び出すまでの手順です。例ではUSBを `E:`、このリポジトリを `E:\pcmc`、CLIなどを置くフォルダーを `E:\pcmc\portable-runtime` とします。PCにPython 3.11以上が必要です。コマンドはPowerShellで実行します。
+
+## 最初の1回
+
+1. **インストールと初期化**
+
+   ```powershell
+   cd E:\pcmc
+   py -m pip install -e ".[claude]"
+   py -m portable_cli_mcp.cli --root portable-runtime init
+   mkdir portable-runtime\bin, portable-runtime\work
+   ```
+
+2. **ngrokの準備**: [ngrok](https://dashboard.ngrok.com/)の無料アカウントを作り、Windows版の `ngrok.exe` を `portable-runtime\bin` に置きます。ダッシュボードで固定ドメイン（Domains）と認証トークン（Your Authtoken）を確認し、トークンをこのPCに登録します。トークンはUSBではなく、PCの `%LocalAppData%\ngrok\ngrok.yml` に保存されます。
+
+   ```powershell
+   .\portable-runtime\bin\ngrok.exe config add-authtoken 自分のトークン
+   ```
+
+3. **設定**: `portable-runtime\config\runtime.json` の `workers` と `tunnel` を次のように書き換えます。`cli_path` と `command` は実際の場所に合わせます。相対パスは `portable-runtime` が起点です。使わないCLIの項目は削除します。
+
+   ```json
+   {
+     "workers": {
+       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work"}},
+       "antigravity": {"options": {"command": "bin/agy.exe", "workspace": "work"}}
+     },
+     "tunnel": {
+       "provider": "ngrok",
+       "command": "bin/ngrok.exe",
+       "public_url": "https://自分の固定ドメイン"
+     }
+   }
+   ```
+
+4. **CLIへのログインと動作確認**: `claude.exe` と `agy.exe` をそれぞれ直接起動してログインし、終了します。続けて次を実行し、どちらも `"verified": true` になることを確認します。契約中の利用枠を少し使います。
+
+   ```powershell
+   py -m portable_cli_mcp.cli --root portable-runtime verify claude
+   py -m portable_cli_mcp.cli --root portable-runtime verify antigravity
+   ```
+
+5. **起動**: `"state": "serving"` と表示されたら公開されています。使う間は、このウィンドウを開いたままにします。
+
+   ```powershell
+   py -m portable_cli_mcp.cli --root portable-runtime serve --tunnel
+   ```
+
+6. **Claude Webに登録**: [コネクターの設定](https://claude.ai/customize/connectors)でカスタムコネクターを追加し、URLに `https://自分の固定ドメイン/mcp` を入力して接続します。ngrokの確認画面が出たら「Visit Site」を押します。
+7. **接続を許可**: 別のPowerShellでコードを発行し、開いた許可画面に入力します（10分間有効・1回限り）。
+
+   ```powershell
+   cd E:\pcmc
+   py -m portable_cli_mcp.cli --root portable-runtime oauth-code --scope claude:session.send --scope antigravity:session.send
+   ```
+
+8. **試す**: 新しいチャットでコネクターを有効にし、「USBのClaudeに『1から10まで足して』と頼んで」のように依頼します。
+
+## 2回目以降
+
+USBを挿し、手順5だけを実行します。終了は `Ctrl+C` です。`stopped` と表示されてからUSBを取り外してください。別のPCでは、手順1の `pip install`、手順2のトークン登録、手順4をそのPCでも行います。
+
+## 使い方の注意
+
+- **長い依頼**: Claude Webは1回の呼び出しを240秒で打ち切ります。そのため180秒を超えた依頼は裏で続け、Claudeが `run__result` で答えを受け取ります。1件の上限は1時間です。
+- **ファイルの変更**: 既定では、CLIがファイル変更やコマンド実行をするたびにPC側の承認が必要です。120秒以内に承認しないと拒否されます。
+
+  ```powershell
+  py -m portable_cli_mcp.cli --root portable-runtime approval-list
+  py -m portable_cli_mcp.cli --root portable-runtime approval-decide 表示されたID --allow
+  ```
+
+  Claude CLIで `work` 内の編集を毎回承認したくない場合は、`claude` の `options` に `"permission_mode": "acceptEdits"` を加え、`verify claude` をやり直します。Claude Webからの依頼だけでファイルが変わるようになるため、必要な場合だけ設定してください。
+- **接続の取り消し**: `oauth-revoke --all` ですべての接続を無効にします。
+- **ngrok無料プランの上限**: 月に1 GB、20,000リクエストです。
+
+## うまくいかないとき
+
+| 表示 | 対応 |
+|---|---|
+| `verified: false` で `auth_required` や `Not logged in` | そのCLIを直接起動してログインし直す |
+| `ngrok is not signed in on this PC` | 手順2のトークン登録を行う |
+| `ERR_NGROK_334` | 同じURLを使っている別のngrokを終了する |
+| `did not reach this server` | `public_url` が自分の固定ドメインと一致しているか確認する |
+| 許可画面で「コードが正しくない」 | `oauth-code` で新しいコードを発行する |
+| ツールが一覧に出ない | `verify` が成功しているか、`oauth-code` の `--scope` に含めたか確認する |

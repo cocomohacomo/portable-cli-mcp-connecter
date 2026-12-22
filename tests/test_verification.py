@@ -58,6 +58,7 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        (self.root / "work").mkdir()
         self.script = self.root / "fake_agy.py"
         self.script.write_text(FAKE_AGY, encoding="utf-8")
 
@@ -65,7 +66,7 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def running(self, mode):
         runtime = Runtime(self.root, RuntimeConfig(workers={"antigravity": {"options": {
             "command": sys.executable, "args": ["-u", str(self.script), mode],
-            "workspace": str(self.root),
+            "workspace": "work",  # Relative to the portable root, as documented.
         }}}))
         await runtime.start()
         try:

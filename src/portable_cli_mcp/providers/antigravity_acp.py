@@ -251,7 +251,11 @@ class AntigravityACPAdapter:
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
                  approval_broker: Any | None = None, approval_timeout: float = 120.0) -> None:
-        self.command, self.args, self.workspace = resolve_command(command), args, workspace
+        self.command, self.args = resolve_command(command), args
+        # Absolute from here on: request paths are resolved inside the workspace,
+        # so a relative setting such as "work" must not be applied twice.
+        self._workspace_root = Path(workspace).expanduser().resolve()
+        self.workspace = str(self._workspace_root)
         self.request_timeout = request_timeout
         self.approval_broker, self.approval_timeout = approval_broker, approval_timeout
         self.client: ACPStdioClient | None = None
@@ -265,7 +269,6 @@ class AntigravityACPAdapter:
         self._agent_capabilities: dict[str, Any] = {}
         self._terminals: dict[str, dict[str, Any]] = {}
         self._active_prompt_tasks: dict[str, asyncio.Task] = {}
-        self._workspace_root = Path(workspace).expanduser().resolve()
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         _, cli_version, fingerprint = await asyncio.to_thread(
