@@ -166,6 +166,18 @@ class AdapterHost:
                 raise
             return detected
 
+    def _record_behavioral_success(
+        self, provider_id: str, request: AdapterRequest, *, evidence_kind: str
+    ) -> None:
+        """Persist evidence only after the native operation completed successfully."""
+        evidence = f"{evidence_kind}:{request.operation}:request_id={request.request_id}"
+        self.capabilities.record_behavioral_verification(
+            provider_id, request.operation, success=True, evidence=evidence
+        )
+        if self.store is not None:
+            manifest = self.capabilities.get_provider(provider_id)
+            self.store.save_capability_manifest(manifest.to_dict())
+
     async def invoke(self, provider_id: str, request: AdapterRequest) -> AdapterResult:
         if self._closed:
             raise AdapterUnavailable("AdapterHost is closed")
@@ -189,6 +201,12 @@ class AdapterHost:
                     result = await adapter.invoke(request)
             if result.request_id != request.request_id:
                 raise AdapterError("Adapter returned a mismatched request_id")
+            # A transport-level response is not enough: only the adapter's
+            # explicit succeeded outcome is behavioral evidence of support.
+            if result.status == "succeeded":
+                self._record_behavioral_success(
+                    provider_id, request, evidence_kind="invoke"
+                )
             return result
 
     async def stream(self, provider_id: str, request: AdapterRequest):
@@ -224,6 +242,12 @@ class AdapterHost:
                 async with asyncio.timeout(request.timeout_seconds):
                     async for event in consume():
                         yield event
+            # Reaching the end of the provider stream without an exception is
+            # the completion boundary. Cancellation, timeout, and malformed
+            # events never reach this point and cannot promote the capability.
+            self._record_behavioral_success(
+                provider_id, request, evidence_kind="stream"
+            )
 
     async def cancel(self, provider_id: str, request_id: str) -> bool:
         if self._closed:
