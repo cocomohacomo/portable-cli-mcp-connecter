@@ -37,6 +37,7 @@ class ACPStdioClient:
         self.request_handler = request_handler
         self._server_request_tasks: set[asyncio.Task] = set()
         self._server_request_tasks_by_id: dict[Any, asyncio.Task] = {}
+        self._server_request_methods: dict[Any, str] = {}
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -120,13 +121,14 @@ class ACPStdioClient:
                         task = asyncio.create_task(self._answer_server_request(message))
                         self._server_request_tasks.add(task)
                         self._server_request_tasks_by_id[message["id"]] = task
+                        self._server_request_methods[message["id"]] = str(message.get("method", ""))
                         task.add_done_callback(
                             lambda done, request_id=message["id"]: self._server_request_done(request_id, done)
                         )
                         continue
                     if message.get("method") == "$/cancel_request":
                         request_id = (message.get("params") or {}).get("requestId")
-                        self._cancel_server_request(request_id)
+                        await self._cancel_server_request(request_id)
                         continue
                     try:
                         self._notifications.put_nowait(message)
@@ -143,17 +145,24 @@ class ACPStdioClient:
                 if not future.done():
                     future.set_exception(ACPProtocolError("ACP process closed"))
 
-    def _cancel_server_request(self, request_id: Any) -> bool:
+    async def _cancel_server_request(self, request_id: Any) -> bool:
         pending = self._server_request_tasks_by_id.get(request_id)
         if pending is None or pending.done():
             return False
+        method = self._server_request_methods.get(request_id, "")
         pending.cancel()
+        cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
+        try:
+            await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
+        except Exception:
+            return False
         return True
 
     def _server_request_done(self, request_id: Any, task: asyncio.Task) -> None:
         self._server_request_tasks.discard(task)
         if self._server_request_tasks_by_id.get(request_id) is task:
             self._server_request_tasks_by_id.pop(request_id, None)
+            self._server_request_methods.pop(request_id, None)
 
     async def _answer_server_request(self, message: dict[str, Any]) -> None:
         request_id = message.get("id")
@@ -165,14 +174,7 @@ class ACPStdioClient:
                 result = await self.request_handler(method, dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except asyncio.CancelledError:
-            cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
-            write_task = asyncio.create_task(
-                self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
-            )
-            try:
-                await asyncio.shield(write_task)
-            except BaseException:
-                await asyncio.gather(write_task, return_exceptions=True)
+            raise
         except PermissionError:
             try:
                 await self._write({"jsonrpc": "2.0", "id": request_id,

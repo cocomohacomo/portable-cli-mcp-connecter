@@ -134,7 +134,7 @@ class ACPClientServiceTests(unittest.TestCase):
             await started.wait()
             pending = client._server_request_tasks_by_id.get(42)
             self.assertIs(task, pending)
-            self.assertTrue(client._cancel_server_request(42))
+            self.assertTrue(await client._cancel_server_request(42))
             await asyncio.gather(pending, return_exceptions=True)
             self.assertEqual(writes, [{
                 "jsonrpc": "2.0", "id": 42, "result": {"outcome": "cancelled"}
