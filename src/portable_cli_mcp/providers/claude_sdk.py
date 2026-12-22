@@ -200,8 +200,11 @@ class ClaudeAgentSDKAdapter:
             options["disallowed_tools"] = self.disallowed_tools
         if self.mcp_servers:
             options["mcp_servers"] = self.mcp_servers
-        if self.setting_sources:
-            options["setting_sources"] = self.setting_sources
+        # SDK >=0.2 loads ambient user/project settings when this is omitted.
+        # An explicit empty list keeps a USB runtime isolated from host settings.
+        options["setting_sources"] = self.setting_sources
+        # Prevent machine/account MCP servers from being implicitly attached.
+        options["strict_mcp_config"] = True
         if self.add_dirs:
             options["add_dirs"] = self.add_dirs
         # Always install the callback. Without a broker it returns PermissionResultDeny,
