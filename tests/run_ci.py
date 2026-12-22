@@ -9,7 +9,7 @@ import unittest
 def main() -> int:
     # If a platform-specific asyncio/process test stalls, retain a useful
     # thread traceback in the Actions log instead of waiting for job timeout.
-    faulthandler.dump_traceback_later(90, repeat=False)
+    faulthandler.dump_traceback_later(180, repeat=False, exit=True)
     suite = unittest.defaultTestLoader.discover("tests")
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     faulthandler.cancel_dump_traceback_later()
