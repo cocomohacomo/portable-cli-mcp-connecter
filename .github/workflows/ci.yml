@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sdk-version: ["0.1.74", "latest"]
+        sdk-version: ["0.1.81", "latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -105,7 +105,7 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -e .
       - name: Install minimum Claude Agent SDK
         if: matrix.sdk-version == '0.1.74'
-        run: python -m pip install "claude-agent-sdk==0.1.74"
+        run: python -m pip install "claude-agent-sdk==0.1.81"
       - name: Install latest Claude Agent SDK
         if: matrix.sdk-version == 'latest'
         run: python -m pip install --upgrade claude-agent-sdk
