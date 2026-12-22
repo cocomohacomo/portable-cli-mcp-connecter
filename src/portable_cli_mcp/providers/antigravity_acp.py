@@ -161,7 +161,7 @@ class ACPStdioClient:
             return False
         method = self._server_request_methods.get(request_id, "")
         pending.cancel()
-        cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
+        cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": {"outcome": "cancelled"}}
         try:
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
         except Exception:
@@ -179,7 +179,7 @@ class ACPStdioClient:
         method = str(message.get("method", ""))
         try:
             if self.request_handler is None:
-                result = {"outcome": "cancelled"}
+                result = {"outcome": {"outcome": "cancelled"}}
             else:
                 result = await self.request_handler(method, dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
@@ -583,24 +583,21 @@ class AntigravityACPAdapter:
                 raise NotImplementedError(method)
             return await self._terminal_request(method, params)
         if method == "session/request_permission":
-            if self.approval_broker is None:
-                return {"outcome": "cancelled"}
+            cancelled = {"outcome": {"outcome": "cancelled"}}
             options = params.get("options") or []
-            if not isinstance(options, list) or not options:
-                return {"outcome": "cancelled"}
-            request_id = "acp-permission-" + secrets.token_urlsafe(12)
-            decision = await self.approval_broker.request(
-                "antigravity", request_id,
-                {"method": method, "session_id": params.get("sessionId"),
-                 "title": params.get("title"), "description": params.get("description"),
-                 "subject": params.get("subject"), "options": options},
-                timeout=self.approval_timeout,
-            )
-            desired = "allow_once" if decision.get("allow") else "reject_once"
-            selected = next((item for item in options if item.get("kind") == desired), None)
+            if self.approval_broker is None or not isinstance(options, list) or not options:
+                return cancelled
+            allowed = await self._approved("acp-permission-" + secrets.token_urlsafe(12), {
+                "method": method, "session_id": params.get("sessionId"),
+                "tool_call": params.get("toolCall"), "options": options,
+            })
+            # Only one-shot choices: a standing permission is the operator's own CLI setting.
+            desired = "allow_once" if allowed else "reject_once"
+            selected = next((item for item in options
+                             if isinstance(item, dict) and item.get("kind") == desired), None)
             if selected is None:
-                return {"outcome": "cancelled"}
-            return {"outcome": "selected", "optionId": selected.get("optionId")}
+                return cancelled
+            return {"outcome": {"outcome": "selected", "optionId": selected.get("optionId")}}
         if method == "elicitation/create":
             if params.get("mode") != "form" or self.approval_broker is None:
                 return {"action": "decline"}

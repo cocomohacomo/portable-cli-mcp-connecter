@@ -6,8 +6,9 @@ from typing import Any, Mapping
 from ..adapter import AdapterResult
 
 
-# Keeps the result inside the 1 MB IPC frame and ledger event limits.
-MAX_TEXT_CHARS = 150_000
+# Claude on the web accepts about 150,000 characters per tool result. This also
+# keeps the result inside the 1 MB IPC frame and ledger event limits.
+MAX_TEXT_CHARS = 140_000
 
 SEND_INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",

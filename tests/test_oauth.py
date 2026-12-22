@@ -137,6 +137,25 @@ class OAuthHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 401)
         return headers
 
+    async def test_requests_without_a_valid_token_are_limited_per_client(self):
+        token = (await self.connect("claude:send"))["access_token"]
+        spam = {"x_forwarded_for": "1.1.1.1, 203.0.113.9"}
+        statuses = [(await self.rpc("wrong", **spam))[0] for _ in range(31)]
+        self.assertEqual(statuses, [401] * 30 + [429])
+        status, headers, _ = await self.request("GET", "/.well-known/oauth-authorization-server", **spam)
+        self.assertEqual((status, headers["retry-after"]), (429, "60"))
+        # A forged first entry does not help; other clients and valid tokens are unaffected.
+        self.assertEqual((await self.rpc("wrong", x_forwarded_for="9.9.9.9, 203.0.113.9"))[0], 429)
+        self.assertEqual((await self.rpc("wrong", x_forwarded_for="198.51.100.1"))[0], 401)
+        self.assertEqual((await self.rpc(token, **spam))[0], 200)
+
+    async def test_public_origin_policy(self):
+        token = (await self.connect("claude:send"))["access_token"]
+        for origin, expected in (("https://claude.ai", 200), (ISSUER, 200), ("https://evil.example", 403),
+                                 ("http://localhost", 403)):
+            with self.subTest(origin):
+                self.assertEqual((await self.rpc(token, origin=origin))[0], expected)
+
     # Successful connection
 
     async def test_full_flow_from_challenge_to_tool_list(self):

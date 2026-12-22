@@ -86,11 +86,11 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
                     "request_id": "early", "arguments": {"prompt": "hi"}})
             outcome = await runtime.adapter_host.verify_capability("antigravity", "session.send")
             self.assertTrue(outcome.verified, outcome.detail)
-            self.assertEqual(self.tools(gateway), ["antigravity__session__send"])
+            self.assertEqual(self.tools(gateway), ["antigravity__run__result", "antigravity__session__send"])
 
         # A restart keeps the verification for the same CLI and settings.
         async with self.running("good") as (runtime, gateway):
-            self.assertEqual(self.tools(gateway), ["antigravity__session__send"])
+            self.assertEqual(self.tools(gateway), ["antigravity__run__result", "antigravity__session__send"])
             others = [c for c in runtime.capabilities.get_provider("antigravity").capabilities
                       if c.capability_id != "session.send"]
             self.assertTrue(others)

@@ -27,6 +27,8 @@ class RuntimeConfig:
     adapters: dict[str, list[str]] = field(default_factory=dict)
     # Native providers run only through the fixed, isolated worker entrypoint.
     workers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Used only by `serve --tunnel`. The ngrok authtoken never belongs here.
+    tunnel: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "RuntimeConfig":
@@ -60,6 +62,7 @@ class RuntimeConfig:
             raise ConfigError("adapters must be an object")
         if not isinstance(self.workers, dict):
             raise ConfigError("workers must be an object")
+        self._validate_tunnel()
         def finite_number(value: Any) -> bool:
             try:
                 return math.isfinite(float(value))
@@ -175,6 +178,27 @@ class RuntimeConfig:
                 raise ConfigError(f"adapter {name!r} must use a non-empty argv array")
             if any("\x00" in part for part in argv):
                 raise ConfigError(f"adapter {name!r} contains a NUL byte")
+
+    def _validate_tunnel(self) -> None:
+        if not isinstance(self.tunnel, dict):
+            raise ConfigError("tunnel must be an object")
+        if not self.tunnel:
+            return
+        unknown = set(self.tunnel) - {"provider", "command", "args", "public_url"}
+        if unknown:
+            raise ConfigError(f"unsupported tunnel options: {', '.join(sorted(map(str, unknown)))}")
+        if self.tunnel.get("provider") != "ngrok":
+            raise ConfigError('tunnel provider must be "ngrok"')
+        for key in ("command", "public_url"):
+            if key in self.tunnel and (
+                not isinstance(self.tunnel[key], str) or not self.tunnel[key].strip() or "\x00" in self.tunnel[key]
+            ):
+                raise ConfigError(f"tunnel {key} must be a non-empty string")
+        args = self.tunnel.get("args", [])
+        if not isinstance(args, list) or any(
+            not isinstance(item, str) or not item or "\x00" in item or "authtoken" in item.lower() for item in args
+        ):
+            raise ConfigError("tunnel args must be non-empty strings and must not contain an authtoken")
 
 
 def resolve_under_root(root: Path, relative: str) -> Path:

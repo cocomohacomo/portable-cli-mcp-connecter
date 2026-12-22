@@ -13,7 +13,8 @@ import hashlib
 import ipaddress
 import json
 import secrets
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -87,12 +88,19 @@ def _accepts_media_type(header: str, media_type: str) -> bool:
     return False
 
 
-def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]) -> str:
+def _mcp_request_id(
+    token: str, scope: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]
+) -> str:
+    """Derive the ledger request ID. ``scope`` is what makes the JSON-RPC ID unique.
+
+    Clients restart JSON-RPC IDs for every connection, so without it a repeated
+    prompt in a new conversation would be mistaken for a retry of the old one.
+    """
     fingerprint = hashlib.sha256(json.dumps(
         {"tool": tool_name, "arguments": arguments},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:16]
-    token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    token_fingerprint = hashlib.sha256(f"{token}\0{scope}".encode("utf-8")).hexdigest()[:12]
     rpc_fingerprint = hashlib.sha256(json.dumps(
         rpc_id, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")).hexdigest()[:12]
@@ -113,7 +121,11 @@ def _mcp_tool_result(
             "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
             "isError": state in ("failed", "cancelled", "unknown"),
         }
-        if not modern:
+        if isinstance(value.get("text"), str) and "run" in value:
+            # The agent's answer as plain text, once: a JSON copy would only
+            # use up the client's result size limit.
+            result["content"][0]["text"] = value["text"]
+        elif not modern:
             result["structuredContent"] = value
     if modern and result.get("resultType") != "input_required":
         result["resultType"] = "complete"
@@ -284,6 +296,31 @@ async def _read_http_body(
     return await asyncio.wait_for(reader.readexactly(length), 10)
 
 
+class _UnauthenticatedLimiter:
+    """Bounds public requests that carry no valid access token, per client and in total."""
+
+    WINDOW_SECONDS = 60.0
+    PER_CLIENT = 30
+    TOTAL = 300
+    MAX_CLIENTS = 1000
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._total = 0
+        self._clients: OrderedDict[str, int] = OrderedDict()
+
+    def allow(self, client: str) -> bool:
+        now = time.monotonic()
+        if now - self._started >= self.WINDOW_SECONDS:
+            self._started, self._total = now, 0
+            self._clients.clear()
+        self._total += 1
+        self._clients[client] = self._clients.get(client, 0) + 1
+        if len(self._clients) > self.MAX_CLIENTS:
+            self._clients.popitem(last=False)
+        return self._total <= self.TOTAL and self._clients.get(client, 0) <= self.PER_CLIENT
+
+
 class MCPStreamableHTTPServer:
     def __init__(
         self,
@@ -331,6 +368,16 @@ class MCPStreamableHTTPServer:
         self._subscription_tasks: set[asyncio.Task] = set()
         self._connection_tasks: set[asyncio.Task] = set()
         self._shutdown_event = asyncio.Event()
+        self._limiter = _UnauthenticatedLimiter()
+
+    async def _rate_limited(self, writer: asyncio.StreamWriter, headers: dict[str, str]) -> bool:
+        """Count one unauthenticated public request; answer 429 and return True over the limit."""
+        # The tunnel appends the address it saw, so only the last entry is trustworthy.
+        client = headers.get("x-forwarded-for", "").rsplit(",", 1)[-1].strip()
+        if self._limiter.allow(client):
+            return False
+        await self._response(writer, 429, {"error": "too many requests"}, {"Retry-After": "60"})
+        return True
 
     def _token_owner(self, token: str) -> str:
         """Digest that owns a session; stable across OAuth access-token refreshes."""
@@ -578,6 +625,7 @@ class MCPStreamableHTTPServer:
             406: "Not Acceptable",
             409: "Conflict",
             413: "Payload Too Large",
+            429: "Too Many Requests",
             500: "Internal Server Error",
         }
         extra = {
@@ -856,7 +904,8 @@ class MCPStreamableHTTPServer:
                         "error": {"code": -32602, "message": "invalid request_id"}})
                     return
             else:
-                request_id = _mcp_request_id(token, rpc_id, tool_name, arguments)
+                request_id = _mcp_request_id(
+                    token, secrets.token_urlsafe(18), rpc_id, tool_name, arguments)
                 gateway_arguments = {"request_id": request_id, "arguments": arguments}
             extension = meta.get("portable-cli-mcp", {})
             if not isinstance(extension, dict) or not isinstance(extension.get("stream", False), bool):
@@ -1031,6 +1080,8 @@ class MCPStreamableHTTPServer:
 
             via_public_host = self.oauth is not None and self.oauth.matches_host(headers.get("host", ""))
             if via_public_host and self.oauth.handles(path.partition("?")[0]):
+                if await self._rate_limited(writer, headers):
+                    return
                 await self._handle_oauth(reader, writer, method, path, headers)
                 return
             if path != "/mcp":
@@ -1047,6 +1098,8 @@ class MCPStreamableHTTPServer:
                 except ValueError:
                     peer_is_loopback = False
                 if not self.allow_anonymous_loopback or not peer_is_loopback:
+                    if via_public_host and await self._rate_limited(writer, headers):
+                        return
                     await self._response(
                         writer, 401, {"error": "bearer token required"},
                         {"WWW-Authenticate": challenge},
@@ -1059,6 +1112,8 @@ class MCPStreamableHTTPServer:
             # Locally issued tokens are not meant for the public endpoint.
             accepts = self.oauth.authenticate if via_public_host else self.token_validator
             if not anonymous_loopback and not accepts(token):
+                if via_public_host and await self._rate_limited(writer, headers):
+                    return
                 await self._response(
                     writer, 401, {"error": "invalid or expired bearer token"},
                     {"WWW-Authenticate": challenge},
@@ -1099,6 +1154,8 @@ class MCPStreamableHTTPServer:
                     )
                 except ValueError:
                     valid_origin = False
+                if via_public_host:
+                    valid_origin = origin in (self.oauth.issuer, "https://claude.ai")
                 if not valid_origin:
                     await self._response(writer, 403, {"error": "Origin not allowed"})
                     return
@@ -1392,7 +1449,8 @@ class MCPStreamableHTTPServer:
                     if not isinstance(internal_request_id, str) or not internal_request_id:
                         raise ValueError("invalid request_id")
                 else:
-                    internal_request_id = _mcp_request_id(token, rpc_id, name, tool_arguments)
+                    internal_request_id = _mcp_request_id(
+                        token, session or "", rpc_id, name, tool_arguments)
                     gateway_arguments = {"request_id": internal_request_id, "arguments": tool_arguments}
                 active_key = (session or "", json.dumps(rpc_id, separators=(",", ":")))
                 if active_key in self._active_calls:

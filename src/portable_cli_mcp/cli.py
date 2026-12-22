@@ -45,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--public-url", help="HTTPS origin of the tunnel (https://host); enables OAuth for Claude on the web")
+    serve.add_argument("--tunnel", action="store_true",
+                       help="Open the ngrok tunnel from config/runtime.json once the server is ready")
     issue = commands.add_parser("token-issue", help="Issue a scoped bearer token (shown once)")
     issue.add_argument("--scope", action="append", required=True, help="Capability scope; repeat as needed")
     issue.add_argument("--ttl", type=int, help="Lifetime in seconds (60..31536000)")
@@ -192,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
             return 0 if changed else 2
         if args.command == "serve":
-            asyncio.run(_serve(runtime, args.host, args.port, args.public_url))
+            asyncio.run(_serve(runtime, args.host, args.port, args.public_url, use_tunnel=args.tunnel))
             return 0
         report = runtime.status() if args.command == "status" else runtime.health()
         report.update({
@@ -215,15 +217,25 @@ async def _verify(runtime: Runtime, provider: str, capability: str, timeout: flo
         await runtime.stop()
 
 
-async def _serve(runtime: Runtime, host: str, port: int, public_url: str | None = None) -> None:
+async def _serve(
+    runtime: Runtime, host: str, port: int, public_url: str | None = None, *, use_tunnel: bool = False,
+) -> None:
     import signal
     from .gateway import MCPGatewayService
     from .http_transport import MCPStreamableHTTPServer
     from .oauth import OAuthProvider, OAuthStore
+    from .tunnel import NgrokTunnel
 
-    # Validate the public URL before any worker process is started.
+    # Validate the public URL and the tunnel setup before any process is started.
+    if use_tunnel:
+        if not runtime.config.tunnel:
+            raise ConfigError("--tunnel needs a tunnel section in config/runtime.json")
+        public_url = public_url or runtime.config.tunnel.get("public_url")
+        if public_url is None:
+            raise ConfigError("--tunnel needs tunnel.public_url in config/runtime.json, or --public-url")
     oauth = None if public_url is None else OAuthProvider(
         OAuthStore(runtime.data_dir / "security.sqlite3"), public_url)
+    tunnel = NgrokTunnel(runtime.root, runtime.config.tunnel, oauth.issuer, port) if use_tunnel else None
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -238,15 +250,39 @@ async def _serve(runtime: Runtime, host: str, port: int, public_url: str | None 
     server = MCPStreamableHTTPServer(gateway, host=host, port=port, oauth=oauth,
                                      token_validator=lambda token: runtime.token_broker.authenticate(token)
                                      and runtime.token_broker.authorize(token, "mcp:connect"))
+    waiters: set[asyncio.Task] = {asyncio.create_task(stopped.wait())}
     try:
         await server.start()
+        if tunnel is not None:
+            # Opened last and closed first, so the public URL never points at nothing.
+            opening = asyncio.create_task(tunnel.start())
+            waiters.add(opening)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if not opening.done():
+                return
+            waiters.discard(opening)
+            opening.result()
+            waiters.add(asyncio.create_task(tunnel.wait_failed()))
         print(json.dumps({"state": "serving", "address": f"{host}:{port}",
                           "public_mcp_url": None if oauth is None else oauth.resource,
+                          "tunnel": None if tunnel is None else "ngrok",
+                          "tools": [f"{item.provider_id}:{capability.capability_id}"
+                                    for item in runtime.capabilities.list_providers()
+                                    for capability in item.capabilities if capability.executable],
                           "transport": "MCP Streamable HTTP JSON/SSE",
                           "sse": "authenticated session event stream with Last-Event-ID replay"}, ensure_ascii=False), flush=True)
-        await stopped.wait()
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        if not stopped.is_set():
+            assert tunnel is not None
+            raise tunnel.failure()
     finally:
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+        if tunnel is not None:
+            await tunnel.stop()
         await server.close()
+        await gateway.close()
         backup = await runtime.stop()
         print(json.dumps({"state": "stopped", "backup": str(backup)}, ensure_ascii=False), flush=True)
 
