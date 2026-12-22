@@ -666,8 +666,14 @@ class AntigravityACPAdapter:
             workspace_uri = request.payload.get("cwd", self.workspace)
             if not isinstance(workspace_uri, str):
                 raise ValueError("cwd must be a string")
-            from pathlib import Path
-            cwd = str(Path(workspace_uri).expanduser().resolve())
+            # A session's cwd grants the ACP agent its effective workspace.
+            # Apply the same confinement policy as filesystem and terminal
+            # operations; resolving a path alone would allow arbitrary host
+            # directories to be handed to the provider.
+            cwd_path = self._workspace_path(workspace_uri, must_exist=True)
+            if not cwd_path.is_dir():
+                raise ValueError("ACP session cwd must be a workspace directory")
+            cwd = str(cwd_path)
             result = await client.request("session/new", {"cwd": cwd, "mcpServers": []})
             session_id = result.get("sessionId")
             if not isinstance(session_id, str):
