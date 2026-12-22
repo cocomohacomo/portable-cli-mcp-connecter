@@ -221,6 +221,10 @@ batch is marked validated. Do not merge this branch until all required CI jobs p
 
 ## P1 hardening follow-up
 
+- ACP session/new now confines the requested cwd to the configured workspace, matching filesystem and terminal operations. Paths outside the workspace and missing/non-directory targets are rejected before the provider receives the session request.
+- Claude remote MCP configuration now recursively rejects secret-bearing keys in nested objects and arrays (including camelCase access-token/client-secret fields), while preserving the explicit non-secret auth_ref/auth_header/auth_prefix controls.
+- Added regression coverage for ACP session cwd escape/missing-directory rejection and nested MCP credential rejection.
+
 - Claude Agent SDK receives `setting_sources=[]` by default and `strict_mcp_config=True` explicitly, avoiding ambient host settings and undeclared host MCP servers. Explicit user/project/local setting sources remain configurable.
 - Remote Claude MCP credentials are host-bound: portable configuration stores only `auth_ref`; the SDK receives the resolved header in memory immediately before client construction. Secret values are not written to portable config, worker startup JSON, or the approval/event ledger.
 - ACP file reads enforce the 4 MiB cap against bytes actually read, protecting against a file growing after a preliminary metadata check.
