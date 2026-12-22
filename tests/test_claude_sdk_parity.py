@@ -1,0 +1,122 @@
+"""Claude Agent SDK parity and approval bridge tests using public-API fakes."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from portable_cli_mcp.adapter import AdapterRequest
+from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
+from portable_cli_mcp.security import ApprovalBroker
+
+
+class FakeClient:
+    def __init__(self):
+        self.calls = []
+    async def connect(self): self.calls.append(("connect",))
+    async def disconnect(self): self.calls.append(("disconnect",))
+    async def set_permission_mode(self, mode): self.calls.append(("permission", mode))
+    async def set_model(self, model): self.calls.append(("model", model))
+    async def get_context_usage(self): return {"used_percentage": 12}
+    async def rewind_files(self, message_id): self.calls.append(("rewind", message_id)); return {"ok": True}
+    async def stop_task(self, task_id): self.calls.append(("stop", task_id))
+    async def get_mcp_status(self): return {"servers": [{"name": "docs", "status": "connected"}]}
+    async def toggle_mcp_server(self, name, enabled): self.calls.append(("toggle", name, enabled))
+    async def reconnect_mcp_server(self, name): self.calls.append(("reconnect", name))
+
+
+class ClaudeParityTests(unittest.TestCase):
+    def test_dynamic_session_and_mcp_controls_use_public_client_methods(self):
+        async def run():
+            adapter = ClaudeAgentSDKAdapter()
+            adapter._started = True
+            client = FakeClient()
+            adapter._client = client
+            for operation, payload in (
+                ("session.set_permission_mode", {"mode": "acceptEdits"}),
+                ("session.set_model", {"model": "claude-test"}),
+                ("session.context_usage", {}),
+                ("session.rewind_files", {"user_message_id": "u-1"}),
+                ("session.stop_task", {"task_id": "task-1"}),
+                ("mcp.status", {}),
+                ("mcp.toggle", {"server_name": "docs", "enabled": False}),
+                ("mcp.reconnect", {"server_name": "docs"}),
+            ):
+                result = await adapter.invoke(AdapterRequest(operation, operation, payload))
+                self.assertEqual(result.status, "completed")
+            self.assertIn(("permission", "acceptEdits"), client.calls)
+            self.assertIn(("model", "claude-test"), client.calls)
+            self.assertIn(("toggle", "docs", False), client.calls)
+            self.assertIn(("reconnect", "docs"), client.calls)
+            with self.assertRaises(ValueError):
+                await adapter.invoke(AdapterRequest("bad", "session.set_permission_mode", {"mode": "bypassPermissions"}))
+        asyncio.run(run())
+
+    def test_permission_callback_is_durable_and_fail_closed(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                broker = ApprovalBroker(Path(tmp) / "security.sqlite3", poll_interval=0.01)
+                sdk = types.ModuleType("claude_agent_sdk")
+                sdk_types = types.ModuleType("claude_agent_sdk.types")
+                class Allow:
+                    def __init__(self, **kwargs): self.kwargs = kwargs
+                class Deny:
+                    def __init__(self, **kwargs): self.kwargs = kwargs
+                sdk_types.PermissionResultAllow = Allow
+                sdk_types.PermissionResultDeny = Deny
+                old_sdk = sys.modules.get("claude_agent_sdk")
+                old_types = sys.modules.get("claude_agent_sdk.types")
+                sys.modules["claude_agent_sdk"] = sdk
+                sys.modules["claude_agent_sdk.types"] = sdk_types
+                try:
+                    adapter = ClaudeAgentSDKAdapter(approval_broker=broker, approval_timeout=1)
+                    adapter._active_request = "req-1"
+                    task = asyncio.create_task(adapter._permission_callback("Bash", {"command": "echo hi"}, {}))
+                    for _ in range(100):
+                        pending = broker.pending()
+                        if pending:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(pending[0]["provider"], "claude")
+                    self.assertEqual(pending[0]["request_id"], "req-1")
+                    self.assertTrue(broker.decide(pending[0]["approval_id"], allow=True))
+                    result = await task
+                    self.assertIsInstance(result, Allow)
+                    self.assertEqual(result.kwargs["updated_input"], {"command": "echo hi"})
+
+                    denied_task = asyncio.create_task(adapter._permission_callback("Write", {"file_path": "/tmp/a"}, {}))
+                    for _ in range(100):
+                        pending = broker.pending()
+                        if pending:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(broker.decide(pending[0]["approval_id"], allow=False))
+                    denied = await denied_task
+                    self.assertIsInstance(denied, Deny)
+
+                    no_broker = ClaudeAgentSDKAdapter()
+                    denied = await no_broker._permission_callback("Bash", {}, {})
+                    self.assertIsInstance(denied, Deny)
+                finally:
+                    if old_sdk is None: sys.modules.pop("claude_agent_sdk", None)
+                    else: sys.modules["claude_agent_sdk"] = old_sdk
+                    if old_types is None: sys.modules.pop("claude_agent_sdk.types", None)
+                    else: sys.modules["claude_agent_sdk.types"] = old_types
+        asyncio.run(run())
+
+    def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(mcp_servers={
+                "remote": {"type": "http", "url": "https://example.invalid/mcp",
+                           "headers": {"Authorization": "secret"}}
+            })
+        with self.assertRaises(ValueError):
+            ClaudeAgentSDKAdapter(permission_mode="bypassPermissions")
+
+
+if __name__ == "__main__":
+    unittest.main()
