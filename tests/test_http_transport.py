@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 
-from portable_cli_mcp.http_transport import MCPStreamableHTTPServer
+from portable_cli_mcp.http_transport import MCPStreamableHTTPServer, _log_level_allows
 
 
 class FakeGateway:
@@ -63,6 +63,19 @@ class FakeGateway:
 
 
 class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_log_level_filters_message_notifications_only(self):
+        message = {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "info", "data": "test"},
+        }
+        self.assertFalse(_log_level_allows(None, message))
+        self.assertFalse(_log_level_allows("warning", message))
+        self.assertTrue(_log_level_allows("info", message))
+        self.assertTrue(_log_level_allows("debug", message))
+        progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}
+        self.assertTrue(_log_level_allows(None, progress))
+
     async def asyncSetUp(self):
         self.server = MCPStreamableHTTPServer(
             FakeGateway(), port=0, token_validator=lambda token: token == "test-token"
