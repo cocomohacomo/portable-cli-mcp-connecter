@@ -112,7 +112,9 @@ class ClaudeParityTests(unittest.TestCase):
     def test_permission_callback_is_installed_even_without_broker(self):
         adapter = ClaudeAgentSDKAdapter()
         options = adapter._options_kwargs()
-        self.assertIs(options["can_use_tool"], adapter._permission_callback)
+        callback = options["can_use_tool"]
+        self.assertIs(callback.__self__, adapter)
+        self.assertIs(callback.__func__, ClaudeAgentSDKAdapter._permission_callback)
 
     def test_worker_options_reject_credentials_embedded_in_mcp_config(self):
         with self.assertRaises(ValueError):
