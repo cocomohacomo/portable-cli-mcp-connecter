@@ -103,7 +103,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"stored": True, "provider": "mcp", "credential_id": credential_id}))
                 return 0
             if args.command == "credential-rotate":
-                if not credentials.exists("mcp", credential_id):
+                previous = credentials.get("mcp", credential_id)
+                if previous is None:
                     raise ValueError("credential does not exist; use credential-set")
                 secret = _prompt_secret("New MCP credential: ")
                 confirmation = _prompt_secret("Confirm new MCP credential: ")
