@@ -135,6 +135,12 @@ class MCPGatewayService:
         if not isinstance(payload, Mapping):
             raise ValueError("arguments must be an object")
         _validate_schema(payload, capability.input_schema)
+        if arguments.get("session_id") is not None:
+            # Continuing a session is a separate operation; do not let it ride
+            # on session.send while it is still unverified for this provider.
+            resume = self.registry.get_provider(provider_id).get("session.resume")
+            if resume is not None and not resume.executable:
+                raise ValueError("session_id is not supported: session.resume is not verified")
         request = AdapterRequest(
             request_id=request_id,
             operation=capability.capability_id,

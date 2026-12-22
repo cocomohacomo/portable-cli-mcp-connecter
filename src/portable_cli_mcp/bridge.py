@@ -85,9 +85,11 @@ class SessionEventBridge:
             current = self.store.get_run(run["run_id"])
             if current["state"] in ("succeeded", "failed", "cancelled", "unknown"):
                 return current, result, True
+            failed = result.status == "failed"
             try:
                 final = self.store.transition(
-                    run["run_id"], "succeeded",
+                    run["run_id"], "failed" if failed else "succeeded",
+                    error_code="provider_reported_failure" if failed else None,
                     provider_session_id=result.provider_session_id,
                 )
             except Exception:

@@ -20,6 +20,12 @@ from typing import Any, Mapping, Awaitable, Callable
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
+from .detection import identify_cli, resolve_command
+from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, send_description, send_result
+
+# request_timeout bounds control messages; an agent turn may take far longer.
+_MAX_TURN_SECONDS = 3600.0
+_AUTH_REQUIRED = -32000
 
 
 class ACPProtocolError(AdapterError):
@@ -80,14 +86,17 @@ class ACPStdioClient:
             self.process.stdin.write(raw)
             await self.process.stdin.drain()
 
-    async def request(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, params: Mapping[str, Any] | None = None,
+                      *, timeout: float | None = None) -> dict[str, Any]:
         self._next_id += 1
         request_id = self._next_id
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
             await self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params or {})})
-            result = await asyncio.wait_for(future, self.request_timeout)
+            result = await asyncio.wait_for(
+                future, self.request_timeout if timeout is None else timeout
+            )
             if not isinstance(result, dict):
                 raise ACPProtocolError(f"Invalid ACP result for {method}")
             return result
@@ -242,7 +251,7 @@ class AntigravityACPAdapter:
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
                  approval_broker: Any | None = None, approval_timeout: float = 120.0) -> None:
-        self.command, self.args, self.workspace = command, args, workspace
+        self.command, self.args, self.workspace = resolve_command(command), args, workspace
         self.request_timeout = request_timeout
         self.approval_broker, self.approval_timeout = approval_broker, approval_timeout
         self.client: ACPStdioClient | None = None
@@ -259,12 +268,18 @@ class AntigravityACPAdapter:
         self._workspace_root = Path(workspace).expanduser().resolve()
 
     async def detect_capabilities(self) -> ProviderCapabilities:
+        _, cli_version, fingerprint = await asyncio.to_thread(
+            identify_cli, self.command, {"adapter": self.adapter_version, "args": list(self.args)},
+        )
         caps = tuple(Capability(
             capability_id=cid, title=title, status=CapabilityStatus.UNKNOWN,
             interface="acp-stdio",
-            limitations=("ACP handshake and operation-specific behavioral verification required",),
+            description=send_description("Antigravity") if cid == "session.send" else "",
+            input_schema=SEND_INPUT_SCHEMA if cid == "session.send" else {},
+            limitations=SEND_LIMITATIONS if cid == "session.send" else ("ACP handshake and operation-specific behavioral verification required",),
             evidence=("official-agy-acp-interface",),
         ) for cid, title in (
+            ("session.send", "Send prompt in a new session"),
             ("session.new", "Create session"), ("session.prompt", "Send prompt"),
             ("session.list", "List sessions"), ("session.load", "Load session"),
             ("session.resume", "Resume session"), ("session.close", "Close session"),
@@ -277,7 +292,9 @@ class AntigravityACPAdapter:
             ("elicitation", "Form-based interactive questions"), ("hooks", "Lifecycle hooks"),
         ))
         return ProviderCapabilities(self.provider_id, self._version, self.adapter_version,
-                                    "acp-stdio", caps, diagnostics=("live ACP handshake required",))
+                                    "acp-stdio", caps,
+                                    diagnostics=("live ACP handshake required", f"cli_version={cli_version}"),
+                                    environment_fingerprint=fingerprint)
 
     async def start(self) -> None:
         self.client = ACPStdioClient(self.command, args=self.args, request_timeout=self.request_timeout,
@@ -660,8 +677,49 @@ class AntigravityACPAdapter:
             raise AdapterError("Antigravity ACP adapter is not started")
         return self.client
 
+    async def _send(self, request: AdapterRequest) -> AdapterResult:
+        """Run one prompt in a new session and return the agent's text."""
+        prompt = request.payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        if request.session_id or request.payload.get("session_id"):
+            raise ValueError("session.send always starts a new Antigravity session")
+        session_id: str | None = None
+        chunks: list[str] = []
+        stop_reason: Any = None
+        try:
+            created = await self.invoke(AdapterRequest(request.request_id, "session.new"))
+            session_id = created.provider_session_id
+            async for event in self.stream(AdapterRequest(
+                request.request_id, "session.prompt", {"prompt": prompt}, session_id,
+            )):
+                if event.event_type == "session.completed":
+                    stop_reason = event.payload.get("stop_reason")
+                    continue
+                update = event.payload.get("update")
+                if not isinstance(update, Mapping) or update.get("sessionUpdate") != "agent_message_chunk":
+                    continue
+                content = update.get("content")
+                if isinstance(content, Mapping) and isinstance(content.get("text"), str):
+                    chunks.append(content["text"])
+        except ACPProtocolError as exc:
+            if exc.code != _AUTH_REQUIRED:
+                raise
+            return send_result(request.request_id, "", session_id, error="auth_required")
+        finally:
+            if session_id is not None:
+                self._session_queues.pop(session_id, None)
+        # Refusals, limits and cancellation are not a completed answer.
+        error = None if stop_reason == "end_turn" else str(stop_reason or "no_stop_reason")
+        return send_result(
+            request.request_id, "".join(chunks), session_id, error=error,
+            details={"stop_reason": stop_reason},
+        )
+
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
         client = await self._require()
+        if request.operation == "session.send":
+            return await self._send(request)
         if request.operation == "session.new":
             workspace_uri = request.payload.get("cwd", self.workspace)
             if not isinstance(workspace_uri, str):
@@ -795,9 +853,9 @@ class AntigravityACPAdapter:
             sequence += 1
             return AdapterEvent(f"agy-{request.request_id}-{sequence}", sequence, event_type, dict(payload))
         async def run_prompt():
-            await client.request("session/prompt", {
+            return await client.request("session/prompt", {
                 "sessionId": session_id, "prompt": [{"type": "text", "text": prompt}],
-            })
+            }, timeout=_MAX_TURN_SECONDS)
         task = asyncio.create_task(run_prompt())
         self._active_prompt_tasks[request.request_id] = task
         try:
@@ -810,7 +868,7 @@ class AntigravityACPAdapter:
                     yield await emit(str(message.get("method")), message.get("params") or {})
                 finally:
                     queue.task_done()
-            await task
+            response = await task
             # The ACP reader sees notifications before the prompt response, but
             # the dispatcher runs independently. Join it before declaring completion.
             await asyncio.wait_for(client._notifications.join(), 2.0)
@@ -820,7 +878,9 @@ class AntigravityACPAdapter:
                     yield await emit(str(message.get("method")), message.get("params") or {})
                 finally:
                     queue.task_done()
-            yield await emit("session.completed", {"session_id": session_id})
+            yield await emit("session.completed", {
+                "session_id": session_id, "stop_reason": response.get("stopReason"),
+            })
         finally:
             self._active_prompt_tasks.pop(request.request_id, None)
             if not task.done():
