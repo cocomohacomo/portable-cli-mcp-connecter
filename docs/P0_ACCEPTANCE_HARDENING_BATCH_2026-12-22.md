@@ -34,7 +34,7 @@ elicitation are not advertised and are not silently claimed as implemented.
 
 ## P0-3: sustained worker RPC load
 
-Added a 160-request concurrent invoke soak through the authenticated worker
+Added a 160-request concurrent invoke load test through the authenticated worker
 proxy, with bounded client concurrency, unique request correlation, result
 completeness, adapter quiescence and post-load health checks.
 
