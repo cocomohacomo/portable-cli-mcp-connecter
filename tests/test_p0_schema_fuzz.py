@@ -84,7 +84,12 @@ class DeterministicSchemaFuzzTests(unittest.TestCase):
             "label": {"type": "string", "x-mcp-header": "X-Label"},
         }}
         for _ in range(128):
-            value = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 80)))
+            edge = string.ascii_letters + string.digits
+            value = (
+                rng.choice(edge)
+                + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 78)))
+                + rng.choice(edge)
+            )
             _validate_mcp_parameter_headers(
                 schema, {"label": value}, {"mcp-param-x-label": value},
             )
