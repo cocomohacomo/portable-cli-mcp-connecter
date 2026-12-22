@@ -38,7 +38,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 - Finite bounded relative timeouts and timezone-aware absolute ISO-8601 deadlines are enforced in the worker process.
 - Worker stdin EOF invokes server shutdown; shutdown cancels in-flight authenticated IPC handlers, closes active streams, releases stream slots and closes the adapter.
 - Added tests for terminal/close races, waiting-pull expiry, active lease renewal and deadline enforcement. Existing worker-generation fencing and duplicate terminal suppression remain.
-- Changed CI concurrency from one workflow-wide group to per-OS/Python matrix job groups. A queued macOS matrix job can no longer hold all newer OS jobs behind a single workflow lock.
+- Removed macOS from the supported platform and CI matrix by product decision. CI acceptance is Windows/Linux only.
 
 ## Findings fixed during review
 
@@ -46,7 +46,7 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 2. An SSE keepalive byte literal contained escaped backslash characters instead of actual CR/LF bytes. Corrected.
 3. MCP tool schemas exposed internal bridge envelope fields (request_id, nested arguments). Tool schemas now expose provider-native input schemas; the HTTP adapter creates the durable envelope internally.
 4. The modern protocol profile initially lacked discovery, subscription acknowledgement and schema-declared parameter-header validation. These are now implemented and covered by focused tests.
-5. Six Ubuntu/Windows matrix jobs occupied available concurrent slots while macOS cells remained queued. CI now uses a separate macOS matrix capped at three concurrent jobs and caps the combined Ubuntu/Windows matrix at two concurrent jobs. Per-matrix-cell concurrency keys cancel superseded cells. The workflow-wide lock and dependency gate were removed so macOS jobs can start while stale non-Mac jobs drain, with non-Mac parallelism deliberately limited to leave runner capacity for macOS.
+5. macOS runner queueing was a recurring source of incomplete CI feedback. Product support is now explicitly Windows/Linux only; macOS jobs and the macOS dependency gate are removed. Ubuntu/Windows matrix parallelism is capped at three.
 
 ## Remaining acceptance gates
 
