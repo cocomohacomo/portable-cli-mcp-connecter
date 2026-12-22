@@ -6,7 +6,7 @@ The native adapters use the official Claude Agent SDK and Antigravity ACP interf
 
 ## Claude Code / Agent SDK
 
-- Uses the optional official Python package through the public bidirectional ClaudeSDKClient API. The supported minimum is claude-agent-sdk 0.1.74, which includes the strict MCP configuration option required for isolation.
+- Uses the optional official Python package through the public bidirectional ClaudeSDKClient API. The supported minimum is claude-agent-sdk 0.1.81, which includes the strict MCP configuration option required for isolation.
 - Session lifecycle helpers include list, metadata, transcript messages, fork, delete, rename, tag, subagent list and subagent transcript.
 - Live session controls include permission-mode change, model change, context usage, file rewind and background task stop.
 - MCP controls include status, toggle and reconnect. Remote MCP credentials use a non-secret `auth_ref` in portable config and resolve from the host OS keyring at connection time. The secret is injected into SDK in-memory headers only; missing entries or unavailable trusted keyring backends fail closed.
