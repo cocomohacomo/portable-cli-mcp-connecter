@@ -325,9 +325,16 @@ class AntigravityACPAdapter:
 
     async def _read_text_file(self, params: dict[str, Any]) -> dict[str, Any]:
         path = self._workspace_path(params.get("path"), must_exist=True)
-        if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
-            raise ValueError("ACP read target must be a regular file no larger than 4 MiB")
-        content = path.read_text(encoding="utf-8")
+        if not path.is_file():
+            raise ValueError("ACP read target must be a regular file")
+        def read_bounded() -> str:
+            with path.open("rb") as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("ACP read target exceeds the 4 MiB limit")
+            return raw.decode("utf-8")
+        # Bound the actual read, not only a racy pre-read stat() result.
+        content = await asyncio.to_thread(read_bounded)
         line = params.get("line")
         limit = params.get("limit")
         if line is not None:
