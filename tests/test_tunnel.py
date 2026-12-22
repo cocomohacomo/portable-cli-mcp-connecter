@@ -28,7 +28,10 @@ with open(state, "w", encoding="utf-8") as stream:
 if mode == "refused":
     with open(settings["log"], "w", encoding="utf-8") as stream:
         stream.write('{"err":"Your authtoken: SECRET-TOKEN\\r\\n\\r\\nERR_NGROK_105"}\n')
-if mode == "up":
+if mode == "stuck":
+    with open(settings["log"], "w", encoding="utf-8") as stream:
+        json.dump({"msg": "failed to reconnect", "err": "dial tcp: timeout " + "aB3_" * 12}, stream)
+if mode in ("up", "stuck"):
     time.sleep(600)
 sys.exit(1)
 '''
@@ -65,7 +68,12 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                 "args": ["-u", str(self.script), mode, str(self.state)]}
 
     def reachable(self, _url):
-        return f"{URL}/mcp" if self.state.exists() else None
+        if not self.state.exists():
+            raise TunnelError("not up yet")
+        return f"{URL}/mcp"
+
+    def unreachable(self, _url):
+        raise TunnelError("HTTP 502 from ngrok")
 
     def started(self):
         return json.loads(self.state.read_text(encoding="utf-8"))
@@ -86,7 +94,7 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(scratch.exists())
 
     async def test_refusal_is_explained_without_the_token(self):
-        agent = NgrokTunnel(self.root, self.options("refused"), URL, 8765, fetch=lambda _url: None)
+        agent = NgrokTunnel(self.root, self.options("refused"), URL, 8765, fetch=self.unreachable)
         with self.assertRaisesRegex(TunnelError, "add-authtoken.*ERR_NGROK_105") as caught:
             await agent.start()
         self.assertNotIn("SECRET", str(caught.exception))
@@ -96,6 +104,14 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TunnelError, "did not reach this server"):
             await agent.start(timeout=1.5)
         self.assertFalse(process_exists(self.started()["pid"]))
+
+    async def test_timeout_says_what_was_seen_without_the_token(self):
+        agent = NgrokTunnel(self.root, self.options("stuck"), URL, 8765, fetch=self.unreachable)
+        with self.assertRaises(TunnelError) as caught:
+            await agent.start(timeout=3)
+        message = str(caught.exception)
+        self.assertIn("HTTP 502 from ngrok", message)
+        self.assertIn("failed to reconnect (dial tcp: timeout [REDACTED])", message)
 
     async def test_losing_the_agent_is_reported(self):
         agent = NgrokTunnel(self.root, self.options("quit"), URL, 8765, fetch=self.reachable)
@@ -130,7 +146,7 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
     async def test_serve_shuts_down_cleanly_when_the_tunnel_cannot_open(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output), self.assertRaises(TunnelError):
-            await asyncio.wait_for(self.serve("refused", lambda _url: None), 40)
+            await asyncio.wait_for(self.serve("refused", self.unreachable), 40)
         self.assertEqual([json.loads(line)["state"] for line in output.getvalue().splitlines()], ["stopped"])
 
     def test_config(self):

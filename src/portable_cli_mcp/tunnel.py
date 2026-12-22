@@ -11,7 +11,9 @@ import json
 import os
 import re
 import shutil
+import ssl
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -45,24 +47,49 @@ def default_ngrok_config() -> Path:
     return (Path(base) if base else Path.home() / ".config") / "ngrok" / "ngrok.yml"
 
 
-def fetch_public_resource(public_url: str) -> str | None:
-    """Return the resource that the public URL identifies itself as, if reachable."""
+def _tls_context() -> ssl.SSLContext:
+    """Verify certificates the way the operating system does, when possible.
+
+    Windows downloads root certificates on demand for browsers but not for
+    Python, so a valid public certificate can look untrusted to plain ssl.
+    truststore is installed together with the Claude Agent SDK.
+    """
+    try:
+        import truststore
+    except ImportError:
+        return ssl.create_default_context()
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def fetch_public_resource(public_url: str) -> str:
+    """Return the resource that the public URL identifies itself as.
+
+    Raises TunnelError with the reason while the URL does not reach an MCP server.
+    """
     request = urllib.request.Request(
         f"{public_url}/.well-known/oauth-protected-resource/mcp",
         headers={"User-Agent": "portable-cli-mcp", "ngrok-skip-browser-warning": "1"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with urllib.request.urlopen(request, timeout=10, context=_tls_context()) as response:
             value = json.loads(response.read(65536))
-    except (OSError, ValueError):
-        return None
-    return value.get("resource") if isinstance(value, dict) else None
+    except urllib.error.HTTPError as exc:
+        code = exc.headers.get("ngrok-error-code") if exc.headers else None
+        source = f"ngrok ({code})" if code else "this server or something in between"
+        raise TunnelError(f"HTTP {exc.code} from {source}") from exc
+    except urllib.error.URLError as exc:
+        raise TunnelError(f"{type(exc.reason).__name__}: {exc.reason}") from exc
+    except (OSError, ValueError) as exc:
+        raise TunnelError(f"{type(exc).__name__}: {exc}") from exc
+    if not isinstance(value, dict) or not isinstance(value.get("resource"), str):
+        raise TunnelError("the reply was not the expected metadata")
+    return value["resource"]
 
 
 class NgrokTunnel:
     def __init__(
         self, root: Path, options: Mapping[str, Any], public_url: str, port: int, *,
-        fetch: Callable[[str], str | None] = fetch_public_resource,
+        fetch: Callable[[str], str] = fetch_public_resource,
     ) -> None:
         self.root, self.public_url, self.port = root, public_url, port
         self._fetch = fetch
@@ -80,7 +107,7 @@ class NgrokTunnel:
         self._supervisor: Supervisor | None = None
         self._scratch: tempfile.TemporaryDirectory | None = None
 
-    async def start(self, timeout: float = 30.0) -> None:
+    async def start(self, timeout: float = 60.0) -> None:
         """Open the tunnel and prove that the public URL reaches this server."""
         # Host-local and removed on stop: ngrok may write its token to its log.
         self._scratch = tempfile.TemporaryDirectory(prefix="portable-cli-mcp-ngrok-", ignore_cleanup_errors=True)
@@ -91,6 +118,7 @@ class NgrokTunnel:
             "web_addr": False, "inspect_db_size": -1, "update_check": False,
             "log": str(self._log), "log_format": "json", "log_level": "info",
         }}), encoding="utf-8")
+        reason = "not checked yet"
         self._supervisor = Supervisor([ChildSpec(
             name="tunnel-ngrok",
             argv=(*self._argv, "http", f"http://127.0.0.1:{self.port}", "--url", self.public_url,
@@ -100,12 +128,20 @@ class NgrokTunnel:
         try:
             await self._supervisor.start()
             async with asyncio.timeout(timeout):
-                while await asyncio.to_thread(self._fetch, self.public_url) != f"{self.public_url}/mcp":
+                while True:
+                    try:
+                        resource = await asyncio.to_thread(self._fetch, self.public_url)
+                        if resource == f"{self.public_url}/mcp":
+                            return
+                        reason = f"it is answered by another server ({resource[:200]})"
+                    except TunnelError as exc:
+                        reason = str(exc)
                     if self._error_code() or not self.alive:
                         raise TunnelError(self._explain("ngrok could not open the tunnel"))
                     await asyncio.sleep(1.0)
         except TimeoutError:
             message = self._explain(f"{self.public_url} did not reach this server within {timeout:.0f} seconds")
+            message += f"\n  last check: {reason}\n  ngrok log: {self._log_summary()}"
             await self.stop()
             raise TunnelError(message) from None
         except BaseException:
@@ -133,6 +169,27 @@ class NgrokTunnel:
         except OSError:
             return None
         return codes[-1] if codes else None
+
+    def _log_summary(self) -> str:
+        """The latest ngrok messages, without anything that could be a token."""
+        try:
+            lines = self._log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return "no log was written"
+        messages: list[str] = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            error = entry.get("err")
+            text = str(entry.get("msg", "")) + (f" ({error})" if error not in (None, "", "<nil>") else "")
+            text = re.sub(r"[A-Za-z0-9_-]{30,}", "[REDACTED]", " ".join(text.split()))[:300]
+            if text and text not in messages:
+                messages.append(text)
+        return " | ".join(messages[-8:]) or "empty"
 
     def _explain(self, summary: str) -> str:
         # Only the code is quoted: the surrounding log text can contain the token.
