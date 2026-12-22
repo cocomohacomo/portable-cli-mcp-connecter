@@ -92,7 +92,7 @@ jobs:
 
   test:
     needs: test-macos
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.test-macos.result == 'success' || needs.test-macos.result == 'failure') }}
     concurrency:
       group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}-${{ matrix.python-version }}
       cancel-in-progress: true
