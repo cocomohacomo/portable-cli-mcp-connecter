@@ -34,6 +34,7 @@ class ACPStdioClient:
         self.request_timeout = request_timeout
         self.request_handler = request_handler
         self._server_request_tasks: set[asyncio.Task] = set()
+        self._server_request_tasks_by_id: dict[Any, asyncio.Task] = {}
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -116,7 +117,16 @@ class ACPStdioClient:
                     if "id" in message:
                         task = asyncio.create_task(self._answer_server_request(message))
                         self._server_request_tasks.add(task)
-                        task.add_done_callback(self._server_request_tasks.discard)
+                        self._server_request_tasks_by_id[message["id"]] = task
+                        task.add_done_callback(
+                            lambda done, request_id=message["id"]: self._server_request_done(request_id, done)
+                        )
+                        continue
+                    if message.get("method") == "$/cancel_request":
+                        request_id = (message.get("params") or {}).get("requestId")
+                        pending = self._server_request_tasks_by_id.get(request_id)
+                        if pending is not None and not pending.done():
+                            pending.cancel()
                         continue
                     try:
                         self._notifications.put_nowait(message)
@@ -133,19 +143,24 @@ class ACPStdioClient:
                 if not future.done():
                     future.set_exception(ACPProtocolError("ACP process closed"))
 
+    def _server_request_done(self, request_id: Any, task: asyncio.Task) -> None:
+        self._server_request_tasks.discard(task)
+        if self._server_request_tasks_by_id.get(request_id) is task:
+            self._server_request_tasks_by_id.pop(request_id, None)
+
     async def _answer_server_request(self, message: dict[str, Any]) -> None:
         request_id = message.get("id")
+        method = str(message.get("method", ""))
         try:
             if self.request_handler is None:
                 result = {"outcome": "cancelled"}
             else:
-                result = await self.request_handler(str(message.get("method", "")),
-                                                    dict(message.get("params") or {}))
+                result = await self.request_handler(method, dict(message.get("params") or {}))
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except BaseException:
+            cancelled = {"action": "cancel"} if method == "elicitation/create" else {"outcome": "cancelled"}
             try:
-                await self._write({"jsonrpc": "2.0", "id": request_id,
-                                   "result": {"outcome": "cancelled"}})
+                await self._write({"jsonrpc": "2.0", "id": request_id, "result": cancelled})
             except BaseException:
                 pass
 

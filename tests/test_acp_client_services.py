@@ -114,6 +114,32 @@ class ACPClientServiceTests(unittest.TestCase):
             self.assertEqual(invalid, {"action": "decline"})
         asyncio.run(run())
 
+    def test_cancel_request_aborts_pending_permission_and_returns_protocol_cancel(self):
+        async def run():
+            writes = []
+            gate = asyncio.Event()
+            async def handler(method, params):
+                await gate.wait()
+                return {"outcome": "selected"}
+            client = __import__("portable_cli_mcp.providers.antigravity_acp", fromlist=["ACPStdioClient"]).ACPStdioClient(request_handler=handler)
+            async def capture(message):
+                writes.append(message)
+            client._write = capture
+            request = {"id": 42, "method": "session/request_permission", "params": {"sessionId": "s1"}}
+            task = asyncio.create_task(client._answer_server_request(request))
+            client._server_request_tasks.add(task)
+            client._server_request_tasks_by_id[42] = task
+            pending = client._server_request_tasks_by_id.get(42)
+            self.assertIs(task, pending)
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            self.assertEqual(writes, [{
+                "jsonrpc": "2.0", "id": 42, "result": {"outcome": "cancelled"}
+            }])
+            client._server_request_done(42, pending)
+            self.assertNotIn(42, client._server_request_tasks_by_id)
+        asyncio.run(run())
+
     def test_cancel_notifies_agent_but_reports_unconfirmed(self):
         async def run():
             class Client:
