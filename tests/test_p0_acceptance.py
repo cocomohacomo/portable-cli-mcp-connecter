@@ -141,21 +141,21 @@ class P0HTTPAdversarialTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_ambiguous_transfer_encoding_and_content_length(self):
         with self.assertRaises(ValueError):
-            await self._read(b"0\\r\\n\\r\\n", {
+            await self._read(b"0\r\n\r\n", {
                 "transfer-encoding": "chunked", "content-length": "0",
             })
 
     async def test_rejects_malformed_chunk_size_and_terminator(self):
         with self.assertRaises(ValueError):
-            await self._read(b"not-hex\\r\\n", {"transfer-encoding": "chunked"})
+            await self._read(b"not-hex\r\n", {"transfer-encoding": "chunked"})
         with self.assertRaises(ValueError):
-            await self._read(b"1\\r\\naX0\\r\\n\\r\\n", {"transfer-encoding": "chunked"})
+            await self._read(b"1\r\naX0\r\n\r\n", {"transfer-encoding": "chunked"})
 
     async def test_rejects_chunked_body_over_limit_and_invalid_trailer(self):
         with self.assertRaises(OverflowError):
-            await self._read(b"401\\r\\n" + b"x" * 1025, {"transfer-encoding": "chunked"})
+            await self._read(b"401\r\n" + b"x" * 1025, {"transfer-encoding": "chunked"})
         with self.assertRaises(ValueError):
-            await self._read(b"0\\r\\ninvalid-trailer\\r\\n\\r\\n", {"transfer-encoding": "chunked"})
+            await self._read(b"0\r\ninvalid-trailer\r\n\r\n", {"transfer-encoding": "chunked"})
 
     def test_rejects_header_annotations_outside_object_properties(self):
         invalid = {
