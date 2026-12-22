@@ -94,4 +94,4 @@ Run:
     portable-cli-mcp --root ./portable-runtime init
     portable-cli-mcp --root ./portable-runtime probe
 
-CI matrix remains Ubuntu / Windows / macOS × Python 3.11 / 3.12 / 3.13. The result for the final commit must be checked before this batch is considered validated.
+CI matrix is Ubuntu / Windows × Python 3.11 / 3.12 / 3.13. macOS is explicitly unsupported and excluded from CI. The result for the final commit must be checked before this batch is considered validated.
