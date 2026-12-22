@@ -12,6 +12,7 @@ The native adapters use the official Claude Agent SDK and Antigravity ACP interf
 - MCP controls include status, toggle and reconnect. MCP server declarations are accepted only when configuration contains no embedded credentials.
 - SDK can-use-tool is wired to the shared durable ApprovalBroker. A permission request is persisted with provider/request correlation and redacted details. Missing broker, timeout or deny means PermissionResultDeny.
 - Declarative PreToolUse deny rules are converted to SDK HookMatcher callbacks. Arbitrary Python callbacks are never accepted from portable JSON config.
+- `setting_sources` is always passed explicitly (default `[]`) and `strict_mcp_config=True` is always enabled, preventing ambient host settings and undeclared host MCP servers from entering a portable session.
 - bypassPermissions is rejected. Authenticated remote MCP server configs remain unavailable until host-bound credential injection is implemented.
 - Native custom tool registration, full hook event coverage, settings mutation APIs beyond the exposed public controls, and live CLI authentication tests remain open.
 
@@ -26,7 +27,7 @@ python -m pip install -e ".[claude]"
 - Starts the official `agy acp` process, performs initialize, and retains negotiated agent capabilities.
 - Implements session create/list/load/fork/resume/close/delete/set-title and prompt streaming. Optional session methods fail closed unless advertised by the agent.
 - Advertises ACP filesystem and terminal client capabilities because the corresponding client request handlers are implemented.
-- `fs/read_text_file` is workspace-confined and bounded to 4 MiB. `fs/write_text_file` is workspace-confined, bounded to 2 MiB, approval-gated and atomically replaced.
+- `fs/read_text_file` is workspace-confined and bounded to 4 MiB based on the actual bytes read, not only a pre-read file-size check. `fs/write_text_file` is workspace-confined, bounded to 2 MiB, approval-gated and atomically replaced.
 - `terminal/create` is argv-based (no shell), workspace-cwd confined, approval-gated, and uses a filtered environment. Output is bounded to 1 MiB. Output, wait, kill and release methods are implemented; wait is capped at 300 seconds.
 - `session/request_permission` maps durable operator decisions to ACP allow_once/reject_once choices. Unknown option shapes are cancelled.
 - Form `elicitation/create` can return structured content supplied with `approval-decide --decision-json`; basic required/type/enum checks run before accepting. URL elicitation is declined until a safe browser/user-interaction bridge exists.
