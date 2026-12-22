@@ -82,7 +82,10 @@ class Runtime:
             if integrity != ["ok"]:
                 raise RuntimeError(f"State store integrity check failed: {integrity}")
             self.recovered_runs = self.store.mark_interrupted_unknown()
-            self.status_registry.publish("starting", {"state": "starting", "ready": False})
+            try:
+                self.status_registry.publish("starting", {"state": "starting", "ready": False})
+            except Exception as status_error:
+                self._status_publish_error = type(status_error).__name__
             await self.supervisor.start()
             statuses = {item.name: item for item in self.supervisor.statuses}
             for provider_id, name in self._worker_names.items():
@@ -267,19 +270,27 @@ class Runtime:
 
     def health(self) -> dict[str, object]:
         integrity = self.store.integrity_check()
-        children = [
-            {
+        children = []
+        for item in self.supervisor.statuses:
+            is_worker = item.name.startswith("worker-")
+            provider_id = item.name.removeprefix("worker-") if is_worker else None
+            children.append({
                 "name": item.name,
                 "state": item.state,
                 "pid": item.pid,
                 "restart_count": item.restart_count,
                 "last_exit_code": item.last_exit_code,
                 "last_error": item.last_error,
-                "worker_connected": item.worker is not None,
-            }
-            for item in self.supervisor.statuses
-        ]
-        adapters_ready = all(item["state"] == "running" for item in children)
+                "worker_connected": (
+                    item.worker is not None
+                    and (not is_worker or provider_id in self._registered_workers)
+                ),
+            })
+        adapters_ready = all(
+            item["state"] == "running"
+            and (not item["name"].startswith("worker-") or item["worker_connected"])
+            for item in children
+        )
         ready = integrity == ["ok"] and adapters_ready
         capability_summary = {
             "providers": len(self.capabilities.list_providers()),
