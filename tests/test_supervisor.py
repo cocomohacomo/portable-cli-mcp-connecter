@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import os
+import signal
 import tempfile
 import unittest
 
@@ -98,6 +99,57 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(guardian.returncode, 0)
             with open(marker, encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "closed")
+
+    async def test_worker_crash_restarts_with_a_new_generation_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = os.path.join(directory, "generation-count")
+            code = (
+                "import json,os,pathlib,sys; cfg=json.loads(sys.stdin.readline()); "
+                "path=pathlib.Path(cfg['marker']); "
+                "count=int(path.read_text())+1 if path.exists() else 1; "
+                "path.write_text(str(count)); "
+                "print(json.dumps({'ready': True, 'port': 43210, "
+                "'identity': {'provider_id': cfg['provider_id'], 'pid': os.getpid(), "
+                "'generation': str(count), 'protocol_version': 1}}), flush=True); "
+                "sys.stdin.read()"
+            )
+            supervisor = Supervisor([
+                ChildSpec(
+                    name="crash-restart-worker",
+                    argv=(sys.executable, "-c", code),
+                    startup_payload={"provider_id": "fake", "marker": marker},
+                    startup_timeout_seconds=5,
+                    max_restarts=1,
+                    backoff_base_seconds=0.01,
+                    backoff_max_seconds=0.01,
+                )
+            ], shutdown_grace_seconds=1)
+            await supervisor.start()
+            try:
+                first = supervisor.statuses[0]
+                self.assertEqual(first.state, "running")
+                first_generation = first.worker["identity"]["generation"]
+                first_pid = first.pid
+                self.assertEqual(first_generation, "1")
+                os.kill(first_pid, signal.SIGTERM)
+
+                replacement = None
+                for _ in range(300):
+                    status = supervisor.statuses[0]
+                    if (
+                        status.state == "running"
+                        and status.worker is not None
+                        and status.worker["identity"]["generation"] != first_generation
+                    ):
+                        replacement = status
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertIsNotNone(replacement, "worker was not restarted with a new generation")
+                self.assertEqual(replacement.worker["identity"]["generation"], "2")
+                self.assertEqual(replacement.restart_count, 1)
+                self.assertNotEqual(replacement.pid, first_pid)
+            finally:
+                await supervisor.stop()
 
     async def test_restart_budget_is_bounded(self):
         supervisor = Supervisor([
