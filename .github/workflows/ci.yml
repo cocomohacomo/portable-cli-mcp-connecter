@@ -10,10 +10,8 @@ on:
 permissions:
   contents: read
 
-# Do not serialize whole workflow runs by PR: a slow matrix cell must not keep
-# the newest commit in GitHub's pending concurrency slot. Matrix-level limits
-# below bound runner use while allowing the current commit to make progress.
-
+# macOS is intentionally outside the supported platform and CI matrix.
+# Keep matrix parallelism bounded to avoid exhausting hosted-runner capacity.
 jobs:
   mcp-conformance:
     runs-on: ubuntu-latest
@@ -71,34 +69,11 @@ jobs:
           if [ -f /tmp/mcp-conformance-server.pid ]; then kill "$(cat /tmp/mcp-conformance-server.pid)" || true; fi
           cat /tmp/mcp-conformance-server.log || true
 
-  test-macos:
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      # Match the documented three-job macOS capacity; avoid serial queueing.
-      max-parallel: 3
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install package
-        run: python -m pip install --upgrade pip && python -m pip install -e .
-      - name: Run tests
-        run: python tests/run_ci.py
-
   test:
-    # Run the macOS matrix first so the combined Ubuntu/Windows matrix cannot
-    # consume every hosted-runner slot while macOS cells are waiting.
-    needs: test-macos
-    if: always()
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # Keep Ubuntu/Windows throughput balanced with the three macOS cells.
+      # Bound concurrent Ubuntu/Windows jobs to the available hosted-runner capacity.
       max-parallel: 3
       matrix:
         os: [ubuntu-latest, windows-latest]
