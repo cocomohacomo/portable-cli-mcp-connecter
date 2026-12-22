@@ -117,7 +117,7 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 | `run__list` / `run__cancel` | 最近の実行の一覧 / 実行の中止 |
 | `approval__decide` | 承認待ちの操作を許可または拒否する。`runtime.json` の `"remote_approvals": false` で無効になり、承認はPCの `approval-decide` だけになる |
 
-`session.send` は、`session_id` を渡さなければ新しい会話を始めます。会話の継続は `verify claude` で `session.resume` を確認できた場合だけ公開します。
+`session.send` は、`session_id` を渡さなければ新しい会話を始めます。会話の継続は `verify` で `session.resume` を確認できたCLIにだけ公開します。
 
 ### Claude WebからのOAuth接続
 

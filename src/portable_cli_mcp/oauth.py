@@ -149,6 +149,11 @@ class OAuthStore:
                         time.time() + OWNER_CODE_TTL))
         return "-".join(code[i:i + 4] for i in range(0, 16, 4))
 
+    def owner_code_outstanding(self) -> bool:
+        """Whether a code was issued that is neither used nor expired."""
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM oauth_owner_codes WHERE expires_at>?", (time.time(),)).fetchone() is not None
+
     def register_client(self, name: str, redirect_uris: list[str]) -> str:
         client_id = "pcmc_client_" + secrets.token_urlsafe(18)
         now = time.time()
@@ -451,7 +456,7 @@ class OAuthProvider:
 <p>許可される操作は、接続コードの発行時に指定した範囲だけです。</p>
 <p><strong>自分でClaudeから接続を始めた場合だけ</strong>、コードを入力してください。</p>
 {alert}<form method="post">
-<label for="owner_code">接続コード（PCで <code>portable-cli-mcp oauth-code</code> を実行して発行）</label>
+<label for="owner_code">接続コード（PCの「Portable CLI コネクター」の「接続コードを発行」か、<code>portable-cli-mcp oauth-code</code> で発行）</label>
 <input id="owner_code" name="owner_code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" autofocus>
 <button name="action" value="approve">許可する</button>
 <button name="action" value="deny" class="secondary">拒否する</button>

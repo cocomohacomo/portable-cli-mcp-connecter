@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,6 +13,7 @@ import time
 from pathlib import Path
 
 from .config import ConfigError, load_config, resolve_under_root
+from .oauth import OWNER_CODE_TTL, OAuthStore
 from .takeover import TakeoverError, is_running, stop_running_instance
 
 # Supervisor, tunnel and database shutdown normally finish well within this.
@@ -49,6 +51,17 @@ class ServerProcess:
 
     def _data_dir(self) -> Path:
         return resolve_under_root(self.root, load_config(self.root).data_dir)
+
+    def issue_connection_code(self) -> str:
+        """The one-time code that lets its holder connect to the configured CLIs."""
+        scopes = [f"{provider}:session.send" for provider in load_config(self.root).workers]
+        return self._oauth_store().issue_owner_code(scopes)
+
+    def connection_code_outstanding(self) -> bool:
+        return self._oauth_store().owner_code_outstanding()
+
+    def _oauth_store(self) -> OAuthStore:
+        return OAuthStore(self._data_dir() / "security.sqlite3")
 
     def replace_other(self) -> None:
         """Stop the other server in the background; `replacing` turns false when done."""
@@ -158,6 +171,7 @@ class App:
         self.closing = False
         self.was_running = False
         self.replacing = False
+        self.code_expires_at: float | None = None
 
         window.title("Portable CLI コネクター")
         window.minsize(460, 300)
@@ -171,6 +185,16 @@ class App:
         self.stop_button = ttk.Button(buttons, text="終了", command=self.stop)
         for button in (self.start_button, self.stop_button):
             button.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
+        connect = ttk.Frame(frame)
+        connect.pack(fill="x", pady=(0, 10))
+        self.code_button = ttk.Button(connect, text="接続コードを発行", command=self.issue_code)
+        self.code_button.pack(side="left", padx=2, ipady=2)
+        self.code = tk.StringVar(window)
+        self.code_field = ttk.Entry(connect, textvariable=self.code, state="readonly", width=21,
+                                    font=("Consolas", 14), justify="center")
+        self.code_field.pack(side="left", padx=8)
+        self.copy_button = ttk.Button(connect, text="コピー", command=self.copy_code)
+        self.copy_button.pack(side="left", ipady=2)
         self.log = scrolledtext.ScrolledText(frame, height=10, width=64, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
         window.protocol("WM_DELETE_WINDOW", self.close)
@@ -183,6 +207,52 @@ class App:
         busy = running or self.closing or self.server.replacing
         self.start_button.configure(state="disabled" if busy else "normal")
         self.stop_button.configure(state="normal" if running and not self.server.stopping else "disabled")
+
+        self.code_button.configure(state="normal" if text == "動作中" else "disabled")
+        if text != "動作中":
+            self.hide_code()
+
+    def issue_code(self) -> None:
+        try:
+            code = self.server.issue_connection_code()
+        except (ConfigError, OSError, ValueError, sqlite3.Error) as exc:
+            self.write(f"接続コードを発行できませんでした: {exc}")
+            return
+        self.code.set(code)
+        self.copy_button.configure(state="normal")
+        self.code_expires_at = time.monotonic() + OWNER_CODE_TTL
+        self.copy_code()
+        # The code itself stays out of the log, which people copy into chats.
+        self.write(f"接続コードを発行し、コピーしました（{OWNER_CODE_TTL // 60}分間有効、1回限り）。\n"
+                   "Claudeのコネクター設定で「接続」を押し、開いた許可画面に貼り付けてください。\n"
+                   "自分で開いた画面以外には入力しないでください。")
+        self.window.after(1000, self.watch_code, self.code_expires_at)
+
+    def copy_code(self) -> None:
+        if self.code.get():
+            self.window.clipboard_clear()
+            self.window.clipboard_append(self.code.get())
+
+    def hide_code(self) -> None:
+        self.code.set("")
+        self.code_expires_at = None
+        self.copy_button.configure(state="disabled")
+
+    def watch_code(self, expires_at: float) -> None:
+        if self.code_expires_at != expires_at:
+            return  # Hidden, or replaced by a newer code with its own watch.
+        try:
+            outstanding = self.server.connection_code_outstanding()
+        except (ConfigError, OSError, sqlite3.Error):
+            outstanding = True  # Busy; ask again.
+        if time.monotonic() >= expires_at:
+            self.write("接続コードの期限が切れました。")
+        elif not outstanding:
+            self.write("接続コードが使われ、接続が許可されました。")
+        else:
+            self.window.after(1000, self.watch_code, expires_at)
+            return
+        self.hide_code()
 
     def write(self, text: str) -> None:
         self.log.configure(state="normal")

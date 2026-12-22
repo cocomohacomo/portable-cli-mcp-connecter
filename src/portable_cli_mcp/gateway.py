@@ -455,9 +455,8 @@ class MCPGatewayService:
     def _pending(self, provider_id: str, request_id: str) -> list[dict[str, Any]]:
         if self.approvals is None:
             return []
-        # Antigravity's requests carry an ID of their own, not that of the run.
-        return [item for item in self.approvals.pending() if item["provider"] == provider_id
-                and (item["request_id"] == request_id or item["request_id"] not in self._runs)]
+        return [item for item in self.approvals.pending()
+                if item["provider"] == provider_id and item["request_id"] == request_id]
 
     def _find_run(self, provider_id: str, run_id: str) -> dict[str, Any]:
         try:
@@ -499,8 +498,11 @@ class MCPGatewayService:
         _validate_schema(arguments, _RUN_LIST_SCHEMA)
         lines = []
         for run in self.bridge.store.list_runs(provider_id):
+            session_id = run["provider_session_id"]
+            if session_id is None and run["request_id"] in self._runs:
+                session_id = (await self.bridge.adapters.progress(provider_id, run["request_id"])).get("session_id")
             lines.append(f"{run['created_at'][:19]}Z run_id: {run['run_id']}, state: {run['state']}, "
-                         f"session_id: {run['provider_session_id'] or '-'}")
+                         f"session_id: {session_id or '-'}")
         return {"run": {}, "text": "\n".join(lines) or "No runs yet."}
 
     async def _approval_decide(self, provider_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -516,13 +518,11 @@ class MCPGatewayService:
             raise ValueError("action does not match the requested action; copy it exactly")
         if not self.approvals.decide(pending["approval_id"], allow=arguments["allow"]):
             raise ValueError("no such pending approval; it may have expired")
-        request_id = pending["request_id"]
-        if request_id not in self._runs:
-            active = [item for item in self.bridge.store.list_runs(provider_id) if item["request_id"] in self._runs]
-            if not active:
-                return {"run": {}, "text": "The decision was recorded."}
-            request_id = active[0]["request_id"]
-        return await self._follow(self.bridge.store.get_run_by_request_id(request_id), self.max_wait_seconds)
+        try:
+            run = self.bridge.store.get_run_by_request_id(pending["request_id"])
+        except StoreError:
+            return {"run": {}, "text": "The decision was recorded."}
+        return await self._follow(run, self.max_wait_seconds)
 
     def _stored_result(self, run: Mapping[str, Any]) -> dict[str, Any] | None:
         for event in self.bridge.store.get_events(run["run_id"]):

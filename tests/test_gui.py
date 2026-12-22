@@ -13,6 +13,7 @@ from test_verification import FAKE_AGY
 from portable_cli_mcp import cli, gui, takeover
 from portable_cli_mcp.config import initialize_layout
 from portable_cli_mcp.instance_lock import InstanceLock
+from portable_cli_mcp.oauth import OAuthStore
 from portable_cli_mcp.status_registry import StatusRegistry
 
 SOURCE = str(Path(__file__).resolve().parents[1] / "src")
@@ -159,9 +160,12 @@ class WindowTests(unittest.TestCase):
             app.start_button.invoke()
             until("動作中")
             self.assertEqual(states(), ("disabled", "normal"))
+            self.check_connection_code(app, root)
             app.stop_button.invoke()
             until("停止中")
             self.assertEqual(states(), ("normal", "disabled"))
+            self.assertEqual(str(app.code_button.cget("state")), "disabled")
+            self.assertEqual(app.code.get(), "")
             other = gui.ServerProcess(root, tunnel=False)
             other.start()
             self.addCleanup(other._process.kill)
@@ -178,6 +182,31 @@ class WindowTests(unittest.TestCase):
             app.close()
             window.mainloop()  # returns once the server has stopped and the window is gone
             self.assertFalse(app.server.running)
+
+    def check_connection_code(self, app, root):
+        with mock.patch.object(app.window, "after") as after:
+            app.code_button.invoke()  # No CLI is configured yet.
+            self.assertEqual(app.code.get(), "")
+            (root / "config/runtime.json").write_text(json.dumps({"workers": {
+                "claude": {}, "antigravity": {}}}), encoding="utf-8")
+            app.code_button.invoke()
+            code = app.code.get()
+            self.assertEqual(app.window.clipboard_get(), code)
+            self.assertNotIn(code, app.log.get("1.0", "end"))
+            _, watch, argument = after.call_args.args
+            watch(argument)
+            self.assertEqual(app.code.get(), code)
+            store = OAuthStore(root / "data/security.sqlite3")
+            client = store.register_client("Claude", ["https://claude.ai/cb"])
+            self.assertTrue(store.approve(code, client_id=client, redirect_uri="https://claude.ai/cb",
+                                          code_challenge="c", resource="r"))
+            self.assertEqual(set(store.grants()[0]["scopes"]), {
+                "mcp:connect", "claude:session.send", "antigravity:session.send"})
+            watch(argument)
+            self.assertEqual(app.code.get(), "")
+            self.assertIn("接続が許可されました", app.log.get("1.0", "end"))
+            (root / "config/runtime.json").write_text("{}", encoding="utf-8")
+            app.code_button.invoke()
 
 
 if __name__ == "__main__":

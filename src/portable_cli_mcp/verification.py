@@ -73,5 +73,5 @@ PROBES: dict[str, Callable[[Invoke, float], Awaitable[tuple[bool, str]]]] = {
 # What `verify` checks when no capability is named, most basic first.
 DEFAULT_PROBES: dict[str, tuple[str, ...]] = {
     "claude": ("session.send", "session.resume"),
-    "antigravity": ("session.send",),
+    "antigravity": ("session.send", "session.resume"),
 }

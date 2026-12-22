@@ -16,13 +16,13 @@
 - IPC currently provides an authenticated loopback primitive; supervisor/guardian and AdapterHost do not yet route all provider requests through it.
 - Approval decision CLI is an operator interface, not a polished approval UI. ACP response mapping is limited to known one-shot allow/reject option kinds; unsupported request shapes fail closed.
 - Token storage is hash-only, not a recoverable encrypted credential vault. Provider credentials remain in their supported host-native stores. Credential values are never exported into portable backups; migration to another host requires re-entering credentials through the official authentication flow. Encrypted USB Vault support is not implemented.
-- Antigravity ACP cancellation sends the protocol notification but reports unconfirmed to the durable bridge because ACP does not provide a correlated cancellation acknowledgement in this path.
+- Antigravity cancellation is reported as confirmed only when the turn has ended, or when the agent acknowledged `session/close`, which must end the work of that session. Otherwise the run is recorded as unknown.
 
 ## OAuth for Claude on the web
 
 `serve --public-url https://host` adds a single-owner OAuth 2.1 authorization server (`oauth.py`) next to `/mcp`. Without the option none of its routes exist.
 
-- **Owner approval**: there is no account or standing password. `oauth-code` issues a one-time code (80 bits, 10 minutes, newest only) on the host, and the consent page requires it. The code carries the granted scopes; scopes requested by the client are ignored.
+- **Owner approval**: there is no account or standing password. `oauth-code` (or the button in the start/stop window) issues a one-time code (80 bits, 10 minutes, newest only) on the host, and the consent page requires it. The code carries the granted scopes; scopes requested by the client are ignored.
 - **Clients**: Dynamic Client Registration only, public clients, and only the callback `https://claude.ai/api/mcp/auth_callback`. Client ID Metadata Documents are not supported because they would make this host fetch client-supplied URLs. Claude Code's loopback callback is not accepted; use a local token there.
 - **Tokens**: S256 PKCE is mandatory. Authorization codes last 2 minutes, access tokens 1 hour, refresh tokens 30 days with rotation. Reusing a redeemed code or a rotated refresh token revokes the whole connection. Only SHA-256 digests are stored, in `data/security.sqlite3`.
 - **Audience**: tokens are bound to `<public URL>/mcp`. Changing the public URL invalidates existing connections.

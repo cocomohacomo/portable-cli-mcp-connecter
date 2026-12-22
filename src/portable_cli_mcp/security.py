@@ -281,8 +281,8 @@ class ApprovalBroker:
                                  (approval_id,)).fetchone()
             if row and row[0] in ("approved", "denied"):
                 return json.loads(row[1] or "{}")
-            if row and row[2] <= time.time():
-                break
+            if row and (row[0] == "expired" or row[2] <= time.time()):
+                break  # Withdrawn with its run, or too late.
             try:
                 await asyncio.sleep(self.poll_interval)
             except asyncio.CancelledError:

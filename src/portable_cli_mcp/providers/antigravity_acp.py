@@ -6,6 +6,7 @@ timeouts and process cleanup; provider semantics stay in AntigravityACPAdapter.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import os
@@ -15,17 +16,71 @@ import hashlib
 import tempfile
 import signal
 import subprocess
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Awaitable, Callable
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from .detection import identify_cli, resolve_command
-from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, send_description, send_result
+from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, activity_line, send_description, send_result
 
 # request_timeout bounds control messages; an agent turn may take far longer.
 _MAX_TURN_SECONDS = 3600.0
 _AUTH_REQUIRED = -32000
+_SESSION_NOT_FOUND = -32002
+# One message can carry a whole file; asyncio's default line limit is 64 KiB.
+_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+_CANCEL_GRACE_SECONDS = 10.0
+_CLOSE_SECONDS = 5.0
+
+
+@dataclass
+class _Run:
+    """What one `session.send` has done so far."""
+    session_id: str | None = None
+    cancelled: bool = False
+    texts: list[str] = field(default_factory=lambda: [""])
+    activity: deque[str] = field(default_factory=lambda: deque(maxlen=20))
+    tool_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def note(self, update: Mapping[str, Any]) -> None:
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            content = update.get("content")
+            if isinstance(content, Mapping) and isinstance(content.get("text"), str):
+                self.texts[-1] += content["text"]
+        elif kind in ("tool_call", "tool_call_update") and isinstance(update.get("toolCallId"), str):
+            known = self.tool_calls.setdefault(update["toolCallId"], {})
+            before = _tool_call_line(known)
+            known.update({key: value for key, value in update.items() if value is not None})
+            if kind == "tool_call" and self.texts[-1].strip():
+                self.activity.append(activity_line(self.texts[-1]))
+                self.texts.append("")
+            line = _tool_call_line(known)
+            if line and line != before:
+                self.activity.append(activity_line(line))
+
+    def latest(self) -> list[str]:
+        return [*self.activity, *([activity_line(self.texts[-1])] if self.texts[-1].strip() else [])]
+
+
+def _tool_call_line(call: Mapping[str, Any]) -> str:
+    title = call.get("title")
+    return f"{call.get('kind') or 'tool'}: {title}" if isinstance(title, str) and title else ""
+
+
+def _permission_details(call: Mapping[str, Any]) -> dict[str, Any]:
+    """The tool call in the shape approvals are shown in: its real input, and what the agent says about it."""
+    raw = call.get("rawInput")
+    tool_input = dict(raw) if isinstance(raw, Mapping) else {} if raw is None else {"input": raw}
+    for key in ("title", "locations", "content"):
+        value = call.get(key)
+        if value and key not in tool_input and value not in tool_input.values():
+            tool_input[key] = value
+    return {"tool_name": str(call.get("kind") or "tool"), "tool_input": tool_input}
 
 
 class ACPProtocolError(AdapterError):
@@ -62,7 +117,7 @@ class ACPStdioClient:
         self.process = await asyncio.create_subprocess_exec(
             executable, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, limit=_MAX_MESSAGE_BYTES,
         )
         self._reader_task = asyncio.create_task(self._read_loop(), name="agy-acp-reader")
         try:
@@ -210,6 +265,11 @@ class ACPStdioClient:
             except BaseException:
                 pass
 
+    @property
+    def alive(self) -> bool:
+        return (self.process is not None and self.process.returncode is None
+                and self._reader_task is not None and not self._reader_task.done())
+
     async def next_notification(self, timeout: float | None = None) -> dict[str, Any]:
         if timeout is None:
             return await self._notifications.get()
@@ -246,7 +306,7 @@ class ACPStdioClient:
 
 class AntigravityACPAdapter:
     provider_id = "antigravity"
-    adapter_version = "0.2.0"
+    adapter_version = "0.3.0"
 
     def __init__(self, *, command: str = "agy", args: tuple[str, ...] = ("acp",),
                  workspace: str = ".", request_timeout: float = 30.0,
@@ -269,6 +329,9 @@ class AntigravityACPAdapter:
         self._agent_capabilities: dict[str, Any] = {}
         self._terminals: dict[str, dict[str, Any]] = {}
         self._active_prompt_tasks: dict[str, asyncio.Task] = {}
+        self._runs: dict[str, _Run] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._restart_lock = asyncio.Lock()
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         _, cli_version, fingerprint = await asyncio.to_thread(
@@ -282,7 +345,7 @@ class AntigravityACPAdapter:
             limitations=SEND_LIMITATIONS if cid == "session.send" else ("ACP handshake and operation-specific behavioral verification required",),
             evidence=("official-agy-acp-interface",),
         ) for cid, title in (
-            ("session.send", "Send prompt in a new session"),
+            ("session.send", "Send prompt"),
             ("session.new", "Create session"), ("session.prompt", "Send prompt"),
             ("session.list", "List sessions"), ("session.load", "Load session"),
             ("session.resume", "Resume session"), ("session.close", "Close session"),
@@ -382,7 +445,7 @@ class AntigravityACPAdapter:
         if not path.parent.is_dir():
             raise ValueError("ACP write parent directory must already exist")
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        approval_id = "acp-write-" + secrets.token_urlsafe(12)
+        approval_id = self._run_of(params.get("sessionId"))[0] or "acp-write-" + secrets.token_urlsafe(12)
         if not await self._approved(approval_id, {
             "action": "filesystem.write", "path": str(path),
             "bytes": len(content.encode("utf-8")), "sha256": digest,
@@ -472,7 +535,7 @@ class AntigravityACPAdapter:
             limit = params.get("outputByteLimit", 65536)
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1024 <= limit <= 1_048_576:
                 raise ValueError("outputByteLimit must be between 1024 and 1048576")
-            approval_id = "acp-terminal-" + secrets.token_urlsafe(12)
+            approval_id = self._run_of(params.get("sessionId"))[0] or "acp-terminal-" + secrets.token_urlsafe(12)
             args_digest = hashlib.sha256(
                 json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
@@ -590,10 +653,21 @@ class AntigravityACPAdapter:
             options = params.get("options") or []
             if self.approval_broker is None or not isinstance(options, list) or not options:
                 return cancelled
-            allowed = await self._approved("acp-permission-" + secrets.token_urlsafe(12), {
-                "method": method, "session_id": params.get("sessionId"),
-                "tool_call": params.get("toolCall"), "options": options,
-            })
+            request_id, run = self._run_of(params.get("sessionId"))
+            call = params.get("toolCall")
+            call = dict(call) if isinstance(call, Mapping) else {}
+            if run is not None and self.client is not None:
+                # The request may name only the ID of a call that was described
+                # just before it, in an update that is still being dispatched.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.client._notifications.join(), 2.0)
+                call = {**run.tool_calls.get(str(call.get("toolCallId")), {}),
+                        **{key: value for key, value in call.items() if value is not None}}
+            allowed = await self._approved(
+                request_id or "acp-permission-" + secrets.token_urlsafe(12),
+                {**_permission_details(call), "session_id": params.get("sessionId")})
+            if run is not None and run.cancelled:
+                return cancelled
             # Only one-shot choices: a standing permission is the operator's own CLI setting.
             desired = "allow_once" if allowed else "reject_once"
             selected = next((item for item in options
@@ -604,7 +678,7 @@ class AntigravityACPAdapter:
         if method == "elicitation/create":
             if params.get("mode") != "form" or self.approval_broker is None:
                 return {"action": "decline"}
-            request_id = "acp-elicitation-" + secrets.token_urlsafe(12)
+            request_id = self._run_of(params.get("sessionId"))[0] or "acp-elicitation-" + secrets.token_urlsafe(12)
             try:
                 decision = await self.approval_broker.request(
                     "antigravity", request_id,
@@ -662,8 +736,12 @@ class AntigravityACPAdapter:
             try:
                 params = message.get("params") or {}
                 session_id = params.get("sessionId")
-                if not isinstance(session_id, str):
-                    continue
+                if session_id not in self._active_sessions.values():
+                    continue  # History replayed by session/load, or news between turns.
+                _, run = self._run_of(session_id)
+                update = params.get("update")
+                if run is not None and isinstance(update, Mapping):
+                    run.note(update)
                 queue = self._session_queues.setdefault(session_id, asyncio.Queue(maxsize=1024))
                 try:
                     queue.put_nowait(message)
@@ -672,47 +750,97 @@ class AntigravityACPAdapter:
             finally:
                 self.client._notifications.task_done()
 
+    def _run_of(self, session_id: Any) -> tuple[str | None, _Run | None]:
+        for request_id, active in self._active_sessions.items():
+            if active == session_id:
+                return request_id, self._runs.get(request_id)
+        return None, None
+
+    async def progress(self, request_id: str) -> dict[str, Any]:
+        """What a running `session.send` has done so far."""
+        run = self._runs.get(request_id)
+        return {} if run is None else {"session_id": run.session_id, "activity": run.latest()}
+
     async def _require(self) -> ACPStdioClient:
         if not self._started or self.client is None:
             raise AdapterError("Antigravity ACP adapter is not started")
         return self.client
 
+    async def _restart_if_ended(self) -> None:
+        """One CLI process serves all sessions; if it ended, saved ones resume in a new one."""
+        async with self._restart_lock:
+            client = await self._require()
+            if client.alive:
+                return
+            await self.close()
+            self._sessions.clear()
+            await self.start()
+
+    async def _open_session(self, request_id: str, session_id: str | None) -> str:
+        if session_id is None:
+            return (await self.invoke(AdapterRequest(request_id, "session.new"))).provider_session_id
+        if session_id not in self._sessions:
+            operation = "session.resume" if self._supports_session("resume") else "session.load"
+            await self.invoke(AdapterRequest(request_id, operation, {"session_id": session_id}))
+        return session_id
+
+    async def _close_session(self, session_id: str) -> bool:
+        """Free a session; it stays saved, so every continuation takes the same way back in."""
+        if self.client is None or not self._supports_session("close"):
+            return False
+        try:
+            await self.client.request("session/close", {"sessionId": session_id}, timeout=_CLOSE_SECONDS)
+        except Exception:
+            return False
+        self._sessions.discard(session_id)
+        return True
+
     async def _send(self, request: AdapterRequest) -> AdapterResult:
-        """Run one prompt in a new session and return the agent's text."""
+        """Run one prompt, in a new session or continuing one, and return the agent's text."""
         prompt = request.payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
-        if request.session_id or request.payload.get("session_id"):
-            raise ValueError("session.send always starts a new Antigravity session")
-        session_id: str | None = None
-        chunks: list[str] = []
-        stop_reason: Any = None
+        session_id = request.session_id or request.payload.get("session_id")
+        if session_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", str(session_id)):
+            raise ValueError("invalid session_id")
+        run = _Run(session_id=session_id)
+        self._runs[request.request_id] = run
         try:
-            created = await self.invoke(AdapterRequest(request.request_id, "session.new"))
-            session_id = created.provider_session_id
-            async for event in self.stream(AdapterRequest(
-                request.request_id, "session.prompt", {"prompt": prompt}, session_id,
-            )):
-                if event.event_type == "session.completed":
-                    stop_reason = event.payload.get("stop_reason")
-                    continue
-                update = event.payload.get("update")
-                if not isinstance(update, Mapping) or update.get("sessionUpdate") != "agent_message_chunk":
-                    continue
-                content = update.get("content")
-                if isinstance(content, Mapping) and isinstance(content.get("text"), str):
-                    chunks.append(content["text"])
-        except ACPProtocolError as exc:
-            if exc.code != _AUTH_REQUIRED:
-                raise
-            return send_result(request.request_id, "", session_id, error="auth_required")
+            # Two turns of one conversation cannot overlap; separate tasks can.
+            async with (asyncio.Lock() if session_id is None
+                        else self._session_locks.setdefault(session_id, asyncio.Lock())):
+                await self._restart_if_ended()
+                return await self._run_turn(request.request_id, prompt, run)
         finally:
-            if session_id is not None:
-                self._session_queues.pop(session_id, None)
+            self._runs.pop(request.request_id, None)
+            run.ended.set()
+
+    async def _run_turn(self, request_id: str, prompt: str, run: _Run) -> AdapterResult:
+        stop_reason: Any = None
+        opened = False
+        try:
+            run.session_id = await self._open_session(request_id, run.session_id)
+            opened = True
+            if run.cancelled:
+                stop_reason = "cancelled"
+            else:
+                async for event in self.stream(AdapterRequest(
+                    request_id, "session.prompt", {"prompt": prompt}, run.session_id,
+                )):
+                    if event.event_type == "session.completed":
+                        stop_reason = event.payload.get("stop_reason")
+        except ACPProtocolError as exc:
+            known = {_AUTH_REQUIRED: "auth_required", _SESSION_NOT_FOUND: "session_not_found"}
+            if exc.code not in known:
+                raise
+            return send_result(request_id, "", run.session_id, error=known[exc.code])
+        finally:
+            if opened:
+                await self._close_session(run.session_id)
         # Refusals, limits and cancellation are not a completed answer.
         error = None if stop_reason == "end_turn" else str(stop_reason or "no_stop_reason")
         return send_result(
-            request.request_id, "".join(chunks), session_id, error=error,
+            request_id, "\n\n".join(text for text in run.texts if text), run.session_id, error=error,
             details={"stop_reason": stop_reason},
         )
 
@@ -887,8 +1015,12 @@ class AntigravityACPAdapter:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             self._active_sessions.pop(request.request_id, None)
+            self._session_queues.pop(session_id, None)
 
     async def cancel(self, request_id: str) -> bool:
+        run = self._runs.get(request_id)
+        if run is not None:
+            return await self._cancel_run(request_id, run)
         session_id = self._active_sessions.get(request_id)
         if session_id is None or self.client is None:
             return False
@@ -898,6 +1030,22 @@ class AntigravityACPAdapter:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         return False
+
+    async def _cancel_run(self, request_id: str, run: _Run) -> bool:
+        """True only once the turn has ended, by itself or with its session."""
+        run.cancelled = True
+        if request_id in self._active_sessions and self.client is not None:
+            await self.client.notify("session/cancel", {"sessionId": run.session_id})
+        try:
+            await asyncio.wait_for(run.ended.wait(), _CANCEL_GRACE_SECONDS)
+            return True
+        except TimeoutError:
+            pass
+        stopped = run.session_id is not None and await self._close_session(run.session_id)
+        task = self._active_prompt_tasks.get(request_id)
+        if task is not None and not task.done():
+            task.cancel()
+        return stopped
 
     async def health(self) -> AdapterHealth:
         alive = (self.client is not None and self.client.process is not None

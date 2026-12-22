@@ -9,6 +9,14 @@ from ..adapter import AdapterResult
 # Claude on the web accepts about 150,000 characters per tool result. This also
 # keeps the result inside the 1 MB IPC frame and ledger event limits.
 MAX_TEXT_CHARS = 140_000
+_MAX_ACTIVITY_CHARS = 200
+
+
+def activity_line(text: str) -> str:
+    """One bounded line about what a running task is doing."""
+    line = " ".join(text.split())
+    return line if len(line) <= _MAX_ACTIVITY_CHARS else line[:_MAX_ACTIVITY_CHARS] + "…"
+
 
 SEND_INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",

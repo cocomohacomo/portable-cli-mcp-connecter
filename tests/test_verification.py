@@ -16,40 +16,86 @@ from portable_cli_mcp import cli
 from portable_cli_mcp.adapter import AdapterError, AdapterRequest
 from portable_cli_mcp.capabilities import CapabilityStatus, CapabilityUnavailable
 from portable_cli_mcp.config import ConfigError, RuntimeConfig
-from portable_cli_mcp.gateway import MCPGatewayService
+from portable_cli_mcp.gateway import MCPGatewayService, _action
+from portable_cli_mcp.providers import antigravity_acp
+from portable_cli_mcp.providers.antigravity_acp import AntigravityACPAdapter
 from portable_cli_mcp.providers.claude_sdk import ClaudeAgentSDKAdapter
 from portable_cli_mcp.providers.detection import identify_cli, resolve_command
 from portable_cli_mcp.runtime import Runtime
+from portable_cli_mcp.security import ApprovalBroker
 from portable_cli_mcp.verification import PROBES
 
-# A stand-in for `agy acp`. "good" answers the probe, "echo" repeats the prompt,
-# "refuse" stops without an answer and "signed-out" needs a sign-in.
+# A stand-in for `agy acp`. "good" answers the probes, "echo" repeats the prompt,
+# "refuse" stops without an answer and "signed-out" needs a sign-in. Like the
+# real one it saves conversations, so another process can resume them.
 FAKE_AGY = r'''
-import json, re, sys
+import json, pathlib, re, sys, uuid
 mode = sys.argv[1]
+saved = pathlib.Path(__file__).with_suffix(".sessions")
+saved.mkdir(exist_ok=True)
+live, waiting = set(), {}
 def out(value): print(json.dumps({"jsonrpc": "2.0", **value}), flush=True)
-def chunk(kind, text):
-    out({"method": "session/update", "params": {"sessionId": "s1", "update": {
-        "sessionUpdate": kind, "content": {"type": "text", "text": text}}}})
+def update(sid, what, **fields):
+    out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": what, **fields}}})
+def chunk(sid, kind, text): update(sid, kind, content={"type": "text", "text": text})
+def end(rid, reason): out({"id": rid, "result": {"stopReason": reason}})
 for line in sys.stdin:
     m = json.loads(line)
-    if "id" not in m: continue
-    if m["method"] == "initialize":
-        out({"id": m["id"], "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "1"}}})
-    elif m["method"] == "session/new" and mode == "signed-out":
+    method, params = m.get("method"), m.get("params") or {}
+    sid = params.get("sessionId")
+    if method == "session/cancel":
+        for key in [k for k, v in waiting.items() if v[1] == sid and mode != "stubborn"]:
+            end(waiting.pop(key)[0], "cancelled")
+    elif method is None and m["id"] in waiting:
+        rid, sid = waiting.pop(m["id"])
+        chunk(sid, "agent_message_chunk", "decision: " + json.dumps(m["result"]["outcome"]))
+        end(rid, "end_turn")
+    elif "id" not in m or method is None:
+        continue
+    elif method == "initialize":
+        out({"id": m["id"], "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "1"},
+             "agentCapabilities": {"sessionCapabilities": {"resume": {}, "close": {}}}}})
+    elif method == "session/new" and mode == "signed-out":
         out({"id": m["id"], "error": {"code": -32000, "message": "auth"}})
-    elif m["method"] == "session/new":
-        out({"id": m["id"], "result": {"sessionId": "s1"}})
-    elif m["method"] == "session/prompt":
-        prompt = m["params"]["prompt"][0]["text"]
-        chunk("user_message_chunk", prompt)
-        if mode == "good":
-            codes = re.findall(r"\b[0-9a-f]{8}\b", prompt)
-            answer = "".join(codes) or "answer to " + prompt
-            chunk("agent_message_chunk", answer[:5]); chunk("agent_message_chunk", answer[5:])
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        (saved / sid).write_text("")
+        live.add(sid)
+        update(sid, "available_commands_update", availableCommands=[])
+        out({"id": m["id"], "result": {"sessionId": sid}})
+    elif method == "session/resume":
+        if (saved / sid).exists():
+            live.add(sid)
+            out({"id": m["id"], "result": {}})
         else:
-            chunk("agent_message_chunk", prompt)
-        out({"id": m["id"], "result": {"stopReason": "refusal" if mode == "refuse" else "end_turn"}})
+            out({"id": m["id"], "error": {"code": -32002, "message": "Session not found"}})
+    elif method == "session/close":
+        live.discard(sid)
+        out({"id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        assert sid in live
+        prompt = params["prompt"][0]["text"]
+        chunk(sid, "user_message_chunk", prompt)
+        if prompt == "crash": sys.exit(1)
+        if prompt.startswith("run "):
+            chunk(sid, "agent_message_chunk", "I will run it.")
+            update(sid, "tool_call", toolCallId="t", title=prompt[4:], kind="execute", status="pending",
+                   rawInput={"command": prompt[4:]}, content=[{"type": "text", "text": "x" * 100_000}])
+            waiting["perm-" + sid] = (m["id"], sid)
+            out({"id": "perm-" + sid, "method": "session/request_permission", "params": {
+                "sessionId": sid, "toolCall": {"toolCallId": "t"}, "options": [
+                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
+            continue
+        if mode == "echo":
+            chunk(sid, "agent_message_chunk", prompt)
+        else:
+            history = (saved / sid).read_text()
+            (saved / sid).write_text(history + prompt)
+            codes = re.findall(r"\b[0-9a-f]{8}\b", history if "remember." in prompt else prompt)
+            answer = "".join(codes) or "answer to " + prompt
+            chunk(sid, "agent_message_chunk", answer[:5]); chunk(sid, "agent_message_chunk", answer[5:])
+        end(m["id"], "refusal" if mode == "refuse" else "end_turn")
 '''
 
 
@@ -109,6 +155,79 @@ class AntigravityVerificationTests(unittest.IsolatedAsyncioTestCase):
         # Different settings are a different environment and need their own check.
         async with self.running("refuse") as (_, gateway):
             self.assertEqual(self.tools(gateway), [])
+
+    async def test_a_conversation_continues_even_in_a_new_cli_process(self):
+        async with self.running("good") as (runtime, _):
+            outcome = await runtime.adapter_host.verify_capability("antigravity", "session.resume")
+            self.assertTrue(outcome.verified, outcome.detail)
+
+        adapter = self.adapter("good")
+        await adapter.start()
+        self.addAsyncCleanup(adapter.close)
+
+        async def send(prompt, **payload):
+            return await adapter.invoke(AdapterRequest(prompt, "session.send", {"prompt": prompt, **payload}))
+
+        first = await send("keep 0123abcd")
+        with self.assertRaises(AdapterError):
+            await send("crash")
+        again = await send("what did I ask you to remember.", session_id=first.provider_session_id)
+        self.assertEqual((again.status, again.payload["text"]), ("completed", "0123abcd"))
+        self.assertEqual(again.provider_session_id, first.provider_session_id)
+        unknown = await send("hi", session_id="missing")
+        self.assertEqual((unknown.status, unknown.payload["error"]), ("failed", "session_not_found"))
+        with self.assertRaises(ValueError):
+            await send("hi", session_id="../x")
+
+    def adapter(self, mode, **options):
+        return AntigravityACPAdapter(command=sys.executable, args=("-u", str(self.script), mode),
+                                     workspace=str(self.root / "work"), **options)
+
+    async def test_each_approval_and_its_answer_belong_to_one_run(self):
+        async with self.running("good") as (runtime, _):
+            await runtime.adapter_host.verify_capability("antigravity", "session.send")
+            gateway = MCPGatewayService(runtime.capabilities, runtime.bridge, authorizer=lambda token, scope: True,
+                                        approvals=runtime.approval_broker)
+
+            async def call(tool, arguments, request_id="unused"):
+                return await gateway.call_tool("t", "antigravity", tool, {
+                    "request_id": request_id, "arguments": arguments})
+
+            one, two, three = await asyncio.gather(*(
+                call("session.send", {"prompt": f"run job {name}"}, name) for name in ("one", "two", "three")))
+            for name, result in (("one", one), ("two", two), ("three", three)):
+                self.assertIn(f"execute: job {name}", result["text"])
+                self.assertIn("- I will run it.\n", result["text"])
+                self.assertEqual(result["text"].count("approval_id:"), 1)
+            self.assertNotIn("session_id: -", (await call("run.list", {}))["text"])
+
+            for name, result, allow, option in (("two", two, True, "yes"), ("one", one, False, "no")):
+                pending = next(item for item in runtime.approval_broker.pending() if item["request_id"] == name)
+                decided = await call("approval.decide", {
+                    "approval_id": pending["approval_id"], "allow": allow, "action": _action(pending["details"])})
+                self.assertEqual(decided["run"]["run_id"], result["run"]["run_id"])
+                self.assertIn(f'"optionId": "{option}"', decided["text"])
+
+            stopped = await call("run.cancel", {"run_id": three["run"]["run_id"]})
+            self.assertIn("state: cancelled", stopped["text"])
+            self.assertEqual(runtime.approval_broker.pending(), [])
+
+    async def test_a_turn_that_ignores_cancel_ends_with_its_session(self):
+        for closes in (True, False):
+            with self.subTest(closes), patch.object(antigravity_acp, "_CANCEL_GRACE_SECONDS", 0.1):
+                broker = ApprovalBroker(self.root / f"approvals-{closes}.sqlite3")
+                adapter = self.adapter("stubborn", approval_broker=broker)
+                await adapter.start()
+                if not closes:
+                    adapter._agent_capabilities = {}
+                task = asyncio.create_task(adapter.invoke(
+                    AdapterRequest("r", "session.send", {"prompt": "run it"})))
+                while not broker.pending() and not task.done():
+                    await asyncio.sleep(0.01)
+                self.assertEqual(await adapter.cancel("r"), closes)
+                await asyncio.gather(task, return_exceptions=True)
+                self.assertFalse(await adapter.cancel("r"))
+                await adapter.close()
 
     async def test_failed_probe_publishes_nothing(self):
         for mode, expected in (("echo", "expected answer"), ("refuse", "refusal"),

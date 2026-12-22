@@ -21,7 +21,7 @@ from typing import Any, Mapping
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
 from .detection import identify_cli, resolve_command
-from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, send_description, send_result
+from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, activity_line, send_description, send_result
 
 
 def _plain(value: Any) -> Any:
@@ -43,7 +43,6 @@ CLAUDE_CODE_PROMPT = {"type": "preset", "preset": "claude_code"}
 # Long enough for a question to travel through a chat to a person and back.
 DEFAULT_APPROVAL_SECONDS = 600.0
 INTERRUPT_GRACE_SECONDS = 10.0
-_MAX_ACTIVITY_CHARS = 200
 
 
 def describe_tool_call(name: str, tool_input: Any) -> str:
@@ -71,10 +70,7 @@ class _Run:
             line = text
         else:
             return
-        line = " ".join(line.split())
-        if len(line) > _MAX_ACTIVITY_CHARS:
-            line = line[:_MAX_ACTIVITY_CHARS] + "…"
-        self.activity.append(("(subagent) " if nested else "") + line)
+        self.activity.append(("(subagent) " if nested else "") + activity_line(line))
 
 
 class ClaudeAgentSDKAdapter:

@@ -89,8 +89,8 @@ The modern profile is implemented and is undergoing official conformance validat
 - `portable-cli-mcp verify <provider>` runs the real operation through the isolated worker and publishes the capability only when the observed reply is correct. `verification.py` lists the probes; a capability without a probe cannot be verified. Only `session.send` has one.
 - A verification is bound to a fingerprint of CLI version and size, adapter settings, host and OS user. A mismatch, or a failed or interrupted recheck, leaves the capability UNKNOWN.
 - `session.send` is implemented for both providers and reports provider errors as FAILED runs. Claude workers accept `cli_path`.
-- Tested with a fake ACP agent through the real Runtime/Guardian/worker path, and with fake SDK clients for Claude. A real signed-out Claude CLI was correctly refused. Not yet tested: a successful `verify` with signed-in Claude or Antigravity CLIs, a physical USB drive, or a Windows host with either CLI.
-- ACP permission responses are nested as the ACP schema requires, a duplicate request ID returns the original answer, and a relative Antigravity `workspace` works as documented. Approvals still have no probe against the real CLI.
+- Tested with a fake ACP agent through the real Runtime/Guardian/worker path, and with fake SDK clients for Claude. A real signed-out Claude CLI was correctly refused.
+- ACP permission responses are nested as the ACP schema requires, a duplicate request ID returns the original answer, and a relative Antigravity `workspace` works as documented. Approvals have no automatic probe, but were tried by hand: on 2026-12-23 (JST) signed-in Claude and Antigravity CLIs on a Windows 10 PC answered, wrote a file and ran an approved command through Claude and ngrok. Continuing an Antigravity conversation, cancelling and refusing were not tried there yet.
 
 ## Claude on the web
 
