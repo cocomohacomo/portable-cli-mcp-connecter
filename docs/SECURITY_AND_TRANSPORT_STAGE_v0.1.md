@@ -3,7 +3,7 @@
 ## Implemented
 
 - TokenBroker issues high-entropy bearer tokens, stores only SHA-256 digests, applies exact or provider-wildcard scopes, supports expiry and revocation, and exposes a one-time token display workflow.
-- HostCredentialBroker stores MCP remote-server credentials only in recognized host OS keyring backends. Writes and rotations are read-back verified; failed updates attempt verified rollback. Compare-and-swap rotation can reject stale credential state. Delete is read-back verified.
+- HostCredentialBroker stores MCP remote-server credentials only in recognized host OS keyring backends. Writes and rotations are read-back verified; failed updates attempt verified rollback. Rotation accepts an expected-current value to reject stale state observed before the write; the OS keyring API does not provide a cross-process atomic compare-and-swap guarantee. Delete is read-back verified.
 - ApprovalBroker persists pending human decisions. ACP agent-originated permission requests are routed to it when supplied to the Antigravity adapter. Missing/expired decisions are denied/cancelled; no implicit approval.
 - MCP HTTP JSON request/response endpoint supports initialize, tools/list, tools/call, ping and session deletion. Every request requires a valid bearer token with the `mcp:connect` scope; tool listing/invocation additionally checks capability scopes. Server binds only to loopback.
 - Authenticated loopback JSON-RPC IPC provides request/response correlation and shared-secret verification for worker-process integration.
