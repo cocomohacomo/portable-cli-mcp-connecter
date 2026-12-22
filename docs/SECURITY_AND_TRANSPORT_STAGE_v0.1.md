@@ -18,6 +18,18 @@
 - Token storage is hash-only, not a recoverable encrypted credential vault. Provider credentials remain in their supported host-native stores. Credential values are never exported into portable backups; migration to another host requires re-entering credentials through the official authentication flow. Encrypted USB Vault support is not implemented.
 - Antigravity ACP cancellation sends the protocol notification but reports unconfirmed to the durable bridge because ACP does not provide a correlated cancellation acknowledgement in this path.
 
+## OAuth for Claude on the web
+
+`serve --public-url https://host` adds a single-owner OAuth 2.1 authorization server (`oauth.py`) next to `/mcp`. Without the option none of its routes exist.
+
+- **Owner approval**: there is no account or standing password. `oauth-code` issues a one-time code (80 bits, 10 minutes, newest only) on the host, and the consent page requires it. The code carries the granted scopes; scopes requested by the client are ignored.
+- **Clients**: Dynamic Client Registration only, public clients, and only the callback `https://claude.ai/api/mcp/auth_callback`. Client ID Metadata Documents are not supported because they would make this host fetch client-supplied URLs. Claude Code's loopback callback is not accepted; use a local token there.
+- **Tokens**: S256 PKCE is mandatory. Authorization codes last 2 minutes, access tokens 1 hour, refresh tokens 30 days with rotation. Reusing a redeemed code or a rotated refresh token revokes the whole connection. Only SHA-256 digests are stored, in `data/security.sqlite3`.
+- **Audience**: tokens are bound to `<public URL>/mcp`. Changing the public URL invalidates existing connections.
+- **Separation**: on the public host only OAuth access tokens are accepted, never `token-issue` tokens. Loopback behavior is unchanged. Anonymous loopback access cannot be combined with a public URL, because a tunnel connects from loopback.
+- **Tunnel requirements**: terminate TLS and preserve the original `Host` header. If `Host` is rewritten to loopback, the OAuth routes return 404 and only locally issued tokens could authenticate.
+- If a refresh response is lost in transit, the client's retry counts as reuse and the connection must be approved again.
+
 ## Host credential lifecycle
 
 Install the optional keyring integration before managing remote MCP credentials:
@@ -51,4 +63,4 @@ portable-cli-mcp --root ./portable-runtime approval-decide APPROVAL_ID --allow
 portable-cli-mcp --root ./portable-runtime approval-decide APPROVAL_ID
 ```
 
-The endpoint intentionally rejects non-loopback bind addresses. A tunnel must terminate behind equivalent authentication and must not be enabled until its lifecycle, origin policy and revocation behavior are implemented and tested.
+The endpoint intentionally rejects non-loopback bind addresses. Public host names are served only with `--public-url` (see above). A tunnel must terminate behind equivalent authentication and must not be enabled until its lifecycle, origin policy and revocation behavior are implemented and tested.

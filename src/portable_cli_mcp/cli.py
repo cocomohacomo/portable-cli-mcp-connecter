@@ -44,11 +44,19 @@ def build_parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", help="Run the authenticated MCP Streamable HTTP endpoint on loopback")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--public-url", help="HTTPS origin of the tunnel (https://host); enables OAuth for Claude on the web")
     issue = commands.add_parser("token-issue", help="Issue a scoped bearer token (shown once)")
     issue.add_argument("--scope", action="append", required=True, help="Capability scope; repeat as needed")
     issue.add_argument("--ttl", type=int, help="Lifetime in seconds (60..31536000)")
     revoke = commands.add_parser("token-revoke", help="Revoke a token by token ID")
     revoke.add_argument("token_id")
+    oauth_code = commands.add_parser("oauth-code", help="Issue a one-time code that approves one Claude web connection")
+    oauth_code.add_argument("--scope", action="append", required=True, help="Capability scope to grant; repeat as needed")
+    commands.add_parser("oauth-list", help="List active OAuth connections")
+    oauth_revoke = commands.add_parser("oauth-revoke", help="Disconnect one OAuth connection, or all of them")
+    oauth_target = oauth_revoke.add_mutually_exclusive_group(required=True)
+    oauth_target.add_argument("grant_id", nargs="?")
+    oauth_target.add_argument("--all", action="store_true")
     credential_set = commands.add_parser("credential-set", help="Store an MCP credential in the host OS secure store (prompted, never passed as an argument)")
     credential_set.add_argument("credential_id")
     credential_rotate = commands.add_parser("credential-rotate", help="Rotate an existing MCP credential in the host OS secure store")
@@ -164,6 +172,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "token-revoke":
             print(json.dumps({"revoked": runtime.token_broker.revoke(args.token_id)}))
             return 0
+        if args.command.startswith("oauth-"):
+            from .oauth import OWNER_CODE_TTL, OAuthStore
+            oauth_store = OAuthStore(runtime.data_dir / "security.sqlite3")
+            if args.command == "oauth-code":
+                print(json.dumps({"code": oauth_store.issue_owner_code(args.scope),
+                                  "expires_in_seconds": OWNER_CODE_TTL,
+                                  "warning": "Enter this code only on a connection page you opened yourself."}))
+            elif args.command == "oauth-list":
+                print(json.dumps(oauth_store.grants(), ensure_ascii=False, indent=2))
+            else:
+                print(json.dumps({"revoked": oauth_store.revoke(None if args.all else args.grant_id)}))
+            return 0
         if args.command == "approval-list":
             print(json.dumps(runtime.approval_broker.pending(), ensure_ascii=False, indent=2))
             return 0
@@ -172,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"decision_recorded": changed, "allow": args.allow}))
             return 0 if changed else 2
         if args.command == "serve":
-            asyncio.run(_serve(runtime, args.host, args.port))
+            asyncio.run(_serve(runtime, args.host, args.port, args.public_url))
             return 0
         report = runtime.status() if args.command == "status" else runtime.health()
         report.update({
@@ -195,11 +215,15 @@ async def _verify(runtime: Runtime, provider: str, capability: str, timeout: flo
         await runtime.stop()
 
 
-async def _serve(runtime: Runtime, host: str, port: int) -> None:
+async def _serve(runtime: Runtime, host: str, port: int, public_url: str | None = None) -> None:
     import signal
     from .gateway import MCPGatewayService
     from .http_transport import MCPStreamableHTTPServer
+    from .oauth import OAuthProvider, OAuthStore
 
+    # Validate the public URL before any worker process is started.
+    oauth = None if public_url is None else OAuthProvider(
+        OAuthStore(runtime.data_dir / "security.sqlite3"), public_url)
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -209,13 +233,15 @@ async def _serve(runtime: Runtime, host: str, port: int) -> None:
             pass
     await runtime.start()
     gateway = MCPGatewayService(runtime.capabilities, runtime.bridge,
-                                runtime.token_broker.authorize)
-    server = MCPStreamableHTTPServer(gateway, host=host, port=port,
+                                lambda token, scope: runtime.token_broker.authorize(token, scope)
+                                or (oauth is not None and oauth.authorize(token, scope)))
+    server = MCPStreamableHTTPServer(gateway, host=host, port=port, oauth=oauth,
                                      token_validator=lambda token: runtime.token_broker.authenticate(token)
                                      and runtime.token_broker.authorize(token, "mcp:connect"))
     try:
         await server.start()
         print(json.dumps({"state": "serving", "address": f"{host}:{port}",
+                          "public_mcp_url": None if oauth is None else oauth.resource,
                           "transport": "MCP Streamable HTTP JSON/SSE",
                           "sse": "authenticated session event stream with Last-Event-ID replay"}, ensure_ascii=False), flush=True)
         await stopped.wait()
