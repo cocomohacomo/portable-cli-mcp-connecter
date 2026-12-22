@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from .config import ConfigError, load_config, resolve_under_root
-from .oauth import OWNER_CODE_TTL, OAuthStore
+from .oauth import OWNER_CODE_TTL, OAuthStore, normalize_public_url
 from .takeover import TakeoverError, is_running, stop_running_instance
 
 # Supervisor, tunnel and database shutdown normally finish well within this.
@@ -51,6 +51,14 @@ class ServerProcess:
 
     def _data_dir(self) -> Path:
         return resolve_under_root(self.root, load_config(self.root).data_dir)
+
+    def public_mcp_url(self) -> str:
+        """The URL to register in Claude, or nothing while it is not configured."""
+        try:
+            url = load_config(self.root).tunnel.get("public_url")
+            return "" if url is None else normalize_public_url(url) + "/mcp"
+        except (ConfigError, OSError, ValueError):
+            return ""  # `serve` explains what is wrong.
 
     def issue_connection_code(self) -> str:
         """The one-time code that lets its holder connect to the configured CLIs."""
@@ -187,14 +195,20 @@ class App:
             button.pack(side="left", expand=True, fill="x", padx=2, ipady=6)
         connect = ttk.Frame(frame)
         connect.pack(fill="x", pady=(0, 10))
+        connect.columnconfigure(1, weight=1)
+        ttk.Label(connect, text="コネクターのURL").grid(row=0, column=0, sticky="w", padx=2)
+        self.url = tk.StringVar(window, server.public_mcp_url() or "（未設定）")
+        ttk.Entry(connect, textvariable=self.url, state="readonly").grid(row=0, column=1, sticky="ew", padx=8)
+        self.url_button = ttk.Button(connect, text="コピー", command=lambda: self.copy(self.server.public_mcp_url()))
+        self.url_button.grid(row=0, column=2, pady=(0, 6))
         self.code_button = ttk.Button(connect, text="接続コードを発行", command=self.issue_code)
-        self.code_button.pack(side="left", padx=2, ipady=2)
+        self.code_button.grid(row=1, column=0, sticky="ew", padx=2)
         self.code = tk.StringVar(window)
         self.code_field = ttk.Entry(connect, textvariable=self.code, state="readonly", width=21,
                                     font=("Consolas", 14), justify="center")
-        self.code_field.pack(side="left", padx=8)
+        self.code_field.grid(row=1, column=1, sticky="ew", padx=8)
         self.copy_button = ttk.Button(connect, text="コピー", command=self.copy_code)
-        self.copy_button.pack(side="left", ipady=2)
+        self.copy_button.grid(row=1, column=2)
         self.log = scrolledtext.ScrolledText(frame, height=10, width=64, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True)
         window.protocol("WM_DELETE_WINDOW", self.close)
@@ -204,6 +218,9 @@ class App:
     def show(self, text: str) -> None:
         self.status.configure(text=text, fg=self.COLORS[text])
         running = self.server.running
+        url = self.server.public_mcp_url()  # The settings may have changed since.
+        self.url.set(url or "（未設定）")
+        self.url_button.configure(state="normal" if url else "disabled")
         busy = running or self.closing or self.server.replacing
         self.start_button.configure(state="disabled" if busy else "normal")
         self.stop_button.configure(state="normal" if running and not self.server.stopping else "disabled")
@@ -229,9 +246,12 @@ class App:
         self.window.after(1000, self.watch_code, self.code_expires_at)
 
     def copy_code(self) -> None:
-        if self.code.get():
+        self.copy(self.code.get())
+
+    def copy(self, text: str) -> None:
+        if text:
             self.window.clipboard_clear()
-            self.window.clipboard_append(self.code.get())
+            self.window.clipboard_append(text)
 
     def hide_code(self) -> None:
         self.code.set("")

@@ -72,7 +72,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
    py -m portable_cli_mcp.cli --root portable-runtime serve --tunnel
    ```
 
-6. **Claude Webに登録**: [コネクターの設定](https://claude.ai/customize/connectors)でカスタムコネクターを追加し、URLに `https://自分の固定ドメイン/mcp` を入力して接続します。ngrokの確認画面が出たら「Visit Site」を押します。
+6. **Claude Webに登録**: [コネクターの設定](https://claude.ai/customize/connectors)でカスタムコネクターを追加し、URLに `https://自分の固定ドメイン/mcp` を入力して接続します。このURLは `PortableCLI.pyw` の画面にも表示され、「コピー」で写せます。ngrokの確認画面が出たら「Visit Site」を押します。
 7. **接続を許可**: `F:\pcmc\PortableCLI.pyw` で起動した場合は、「接続コードを発行」を押します。コードが表示され、自動でコピーされるので、開いた許可画面に貼り付けます（10分間有効・1回限り）。手順5のPowerShellで起動した場合は、別のPowerShellでコードを発行します。
 
    ```powershell
