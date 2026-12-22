@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from portable_cli_mcp.adapter import AdapterRequest
 from portable_cli_mcp.providers.antigravity_acp import AntigravityACPAdapter
 
 
@@ -20,6 +21,38 @@ class FakeApprovalBroker:
 
 
 class ACPClientServiceTests(unittest.TestCase):
+    def test_new_session_cwd_is_confined_to_workspace(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+                class Client:
+                    def __init__(self):
+                        self.calls = []
+                    async def request(self, method, params):
+                        self.calls.append((method, params))
+                        return {"sessionId": "session-1"}
+
+                adapter = AntigravityACPAdapter(workspace=tmp)
+                adapter.client = Client()
+                adapter._started = True
+                result = await adapter.invoke(AdapterRequest(
+                    "request-1", "session.new", {"cwd": "."}
+                ))
+                self.assertEqual(result.session_id, "session-1")
+                self.assertEqual(adapter.client.calls[0][0], "session/new")
+                self.assertEqual(adapter.client.calls[0][1]["cwd"], str(Path(tmp).resolve()))
+
+                with self.assertRaises(ValueError):
+                    await adapter.invoke(AdapterRequest(
+                        "request-2", "session.new", {"cwd": outside}
+                    ))
+                self.assertEqual(len(adapter.client.calls), 1)
+                with self.assertRaises(ValueError):
+                    await adapter.invoke(AdapterRequest(
+                        "request-3", "session.new", {"cwd": str(Path(tmp) / "missing")}
+                    ))
+                self.assertEqual(len(adapter.client.calls), 1)
+        asyncio.run(run())
+
     def test_workspace_read_write_and_escape_protection(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
