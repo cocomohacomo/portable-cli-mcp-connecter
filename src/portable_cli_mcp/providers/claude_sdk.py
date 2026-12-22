@@ -173,8 +173,11 @@ class ClaudeAgentSDKAdapter:
                     from ..security import HostCredentialBroker
                     broker = HostCredentialBroker()
                 secret = broker.get("mcp", auth_ref)
-                if not isinstance(secret, str) or not secret:
-                    raise AdapterError(f"host credential reference is unavailable for MCP server {name!r}")
+                if (
+                    not isinstance(secret, str) or not secret
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in secret)
+                ):
+                    raise AdapterError(f"host credential reference is unavailable or invalid for MCP server {name!r}")
                 spec["headers"] = {header: prefix + secret}
             resolved[name] = spec
         return resolved
