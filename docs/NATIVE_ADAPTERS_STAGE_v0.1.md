@@ -9,7 +9,7 @@ The native adapters use the official Claude Agent SDK and Antigravity ACP interf
 - Uses the optional official Python package through the public bidirectional ClaudeSDKClient API.
 - Session lifecycle helpers include list, metadata, transcript messages, fork, delete, rename, tag, subagent list and subagent transcript.
 - Live session controls include permission-mode change, model change, context usage, file rewind and background task stop.
-- MCP controls include status, toggle and reconnect. MCP server declarations are accepted only when configuration contains no embedded credentials.
+- MCP controls include status, toggle and reconnect. Remote MCP credentials use a non-secret `auth_ref` in portable config and resolve from the host OS keyring at connection time. The secret is injected into SDK in-memory headers only; missing entries or unavailable trusted keyring backends fail closed.
 - SDK can-use-tool is wired to the shared durable ApprovalBroker. A permission request is persisted with provider/request correlation and redacted details. Missing broker, timeout or deny means PermissionResultDeny.
 - Declarative PreToolUse deny rules are converted to SDK HookMatcher callbacks. Arbitrary Python callbacks are never accepted from portable JSON config.
 - `setting_sources` is always passed explicitly (default `[]`) and `strict_mcp_config=True` is always enabled, preventing ambient host settings and undeclared host MCP servers from entering a portable session.
