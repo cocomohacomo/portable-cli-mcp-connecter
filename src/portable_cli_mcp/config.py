@@ -27,6 +27,12 @@ class RuntimeConfig:
     adapters: dict[str, list[str]] = field(default_factory=dict)
     # Native providers run only through the fixed, isolated worker entrypoint.
     workers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Used only by `serve --tunnel`. The ngrok authtoken never belongs here.
+    tunnel: dict[str, Any] = field(default_factory=dict)
+
+    # Whoever may start a run may also answer its approval requests. False keeps
+    # them on this computer (`approval-list`, `approval-decide`).
+    remote_approvals: bool = True
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "RuntimeConfig":
@@ -56,10 +62,13 @@ class RuntimeConfig:
                 raise ConfigError(f"{name} must be a non-empty relative path")
             if ".." in Path(raw).parts:
                 raise ConfigError(f"{name} must not escape the portable root")
+        if not isinstance(self.remote_approvals, bool):
+            raise ConfigError("remote_approvals must be true or false")
         if not isinstance(self.adapters, dict):
             raise ConfigError("adapters must be an object")
         if not isinstance(self.workers, dict):
             raise ConfigError("workers must be an object")
+        self._validate_tunnel()
         def finite_number(value: Any) -> bool:
             try:
                 return math.isfinite(float(value))
@@ -78,7 +87,7 @@ class RuntimeConfig:
                     "cwd", "permission_mode", "model", "max_turns", "hooks",
                     "approval_timeout", "allowed_tools", "disallowed_tools",
                     "mcp_servers", "setting_sources", "system_prompt", "add_dirs",
-                    "max_budget_usd", "fallback_model",
+                    "max_budget_usd", "fallback_model", "cli_path",
                 },
                 "antigravity": {"command", "args", "workspace", "request_timeout", "approval_timeout"},
             }[provider]
@@ -105,6 +114,13 @@ class RuntimeConfig:
                 for key in ("cwd", "model", "system_prompt", "fallback_model"):
                     if key in options and options[key] is not None and not isinstance(options[key], str):
                         raise ConfigError(f"Claude {key} must be a string")
+                if "cli_path" in options:
+                    cli_path = options["cli_path"]
+                    if not isinstance(cli_path, str) or not cli_path.strip() or "\x00" in cli_path:
+                        raise ConfigError("Claude cli_path must be a non-empty executable path")
+                    if cli_path.rstrip(". ").lower().endswith((".cmd", ".bat")):
+                        # The Agent SDK refuses batch shims because cmd.exe re-parses arguments.
+                        raise ConfigError("Claude cli_path must be a native executable, not a .cmd/.bat file")
                 if "max_turns" in options and (
                     isinstance(options["max_turns"], bool) or
                     not isinstance(options["max_turns"], int) or options["max_turns"] < 1
@@ -169,6 +185,27 @@ class RuntimeConfig:
             if any("\x00" in part for part in argv):
                 raise ConfigError(f"adapter {name!r} contains a NUL byte")
 
+    def _validate_tunnel(self) -> None:
+        if not isinstance(self.tunnel, dict):
+            raise ConfigError("tunnel must be an object")
+        if not self.tunnel:
+            return
+        unknown = set(self.tunnel) - {"provider", "command", "args", "public_url"}
+        if unknown:
+            raise ConfigError(f"unsupported tunnel options: {', '.join(sorted(map(str, unknown)))}")
+        if self.tunnel.get("provider") != "ngrok":
+            raise ConfigError('tunnel provider must be "ngrok"')
+        for key in ("command", "public_url"):
+            if key in self.tunnel and (
+                not isinstance(self.tunnel[key], str) or not self.tunnel[key].strip() or "\x00" in self.tunnel[key]
+            ):
+                raise ConfigError(f"tunnel {key} must be a non-empty string")
+        args = self.tunnel.get("args", [])
+        if not isinstance(args, list) or any(
+            not isinstance(item, str) or not item or "\x00" in item or "authtoken" in item.lower() for item in args
+        ):
+            raise ConfigError("tunnel args must be non-empty strings and must not contain an authtoken")
+
 
 def resolve_under_root(root: Path, relative: str) -> Path:
     """Resolve a configured path and reject symlink/path traversal outside the USB root."""
@@ -224,7 +261,8 @@ def load_config(root: Path) -> RuntimeConfig:
     if not path.exists():
         return RuntimeConfig()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # Windows editors may save the file with a byte order mark.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"Cannot read {path}: {exc}") from exc
     return RuntimeConfig.from_mapping(raw)

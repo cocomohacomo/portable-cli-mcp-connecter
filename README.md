@@ -70,6 +70,74 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
 
 秘密情報は対話TTYの非表示プロンプトから入力し、確認入力を照合します。リダイレクトされた標準入力からの秘密入力は拒否します。秘密情報をコマンド引数・環境変数へ渡すオプションは設けていません。削除は既定で対話確認を要求し、`--yes` は自動化時に限って使用してください。別PCへの移行時はOSキーチェーンをコピーせず、対象PCで公式認証・資格情報登録をやり直します。バックアップには資格情報の秘密値を含めません。
 
+## CLIへのプロンプト送信（session.send）を公開する
+
+検出しただけの機能はMCPのツール一覧に出ません。`verify` が実際のCLIへテスト用プロンプトを1回送り、正しい返答を確認できた機能だけを公開します。現在確認できるのは `session.send` だけです。
+
+1. `config/runtime.json` にCLIを登録します。相対パスはポータブルルート（USB側）が起点です。名前だけを書くとPATHから探します。
+
+   ```json
+   {
+     "workers": {
+       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work", "permission_mode": "acceptEdits"}},
+       "antigravity": {"options": {"command": "bin/agy.exe", "workspace": "work"}}
+     }
+   }
+   ```
+
+   使わないCLIの項目は書かないでください。`cwd` と `workspace` のフォルダーは先に作成します。Claudeの利用には `python -m pip install -e ".[claude]"` が必要です。`cli_path` を省略すると、SDK同梱のCLI、PATH上のCLIの順に使います。Windowsでは `claude.exe` を指定します（`.cmd` / `.bat` は不可）。`"permission_mode": "acceptEdits"` は `cwd` 内のファイルの編集と削除を承認なしで許可します。毎回承認したい場合はこの項目を消します。
+
+2. 各CLIを直接起動してログインします。
+
+3. `serve` を停止した状態で確認します。契約中のプランの利用枠を少し消費します。
+
+   ```bash
+   portable-cli-mcp --root ./portable-runtime verify claude
+   portable-cli-mcp --root ./portable-runtime verify antigravity
+   ```
+
+   `"verified": true` なら成功です。失敗時は `detail` に理由が出て、以前の確認結果も取り消されます。
+
+4. トークンを発行して起動します。ツール名は `claude__session__send` / `antigravity__session__send` です。
+
+   ```bash
+   portable-cli-mcp --root ./portable-runtime token-issue --scope mcp:connect --scope claude:session.send --scope antigravity:session.send
+   portable-cli-mcp --root ./portable-runtime serve
+   ```
+
+確認結果は、CLIのバージョンとサイズ、主な設定、PC、OSユーザーの組み合わせに対して保存します。どれかが変わると公開を止めるので、`verify` をやり直してください。ログアウトは検知できず、その場合は呼び出しがエラーになります。
+
+45秒を超えた依頼は裏で続き、`run_id` を返します。`claude__run__result` / `antigravity__run__result` に渡すと答えを受け取れます。
+
+同じスコープで、次のツールも使えます。
+
+| ツール | 働き |
+|---|---|
+| `run__result` | 答えを待つ。実行中なら、これまでの作業と承認待ちの操作を返す |
+| `run__list` / `run__cancel` | 最近の実行の一覧 / 実行の中止 |
+| `approval__decide` | 承認待ちの操作を許可または拒否する。`runtime.json` の `"remote_approvals": false` で無効になり、承認はPCの `approval-decide` だけになる |
+
+`session.send` は、`session_id` を渡さなければ新しい会話を始めます。会話の継続は `verify` で `session.resume` を確認できたCLIにだけ公開します。
+
+### Claude WebからのOAuth接続
+
+最初から最後までの手順は [Claude Webから呼び出すための設定手順](docs/CLAUDE_WEB_SETUP.md) にあります。ここでは個々のコマンドを説明します。 起動と終了だけなら、`PortableCLI.pyw` をダブルクリックして開くウィンドウでもできます。
+
+Claude Webのカスタムコネクターから接続する場合は、公開URLを指定して `serve` を起動します。指定しない限りOAuthは無効で、従来どおりローカル専用です。
+
+```bash
+# 1. トンネルの公開URLを指定して起動（待ち受けは127.0.0.1のまま）
+portable-cli-mcp --root ./portable-runtime serve --public-url https://your-host.example.com
+# 2. Claude Webのカスタムコネクターに https://your-host.example.com/mcp を登録し、接続を始める
+# 3. 同じPCで接続コードを発行し、開いた許可画面に入力する（10分間有効・1回限り）
+portable-cli-mcp --root ./portable-runtime oauth-code --scope claude:session.send
+# 接続の一覧と切断
+portable-cli-mcp --root ./portable-runtime oauth-list
+portable-cli-mcp --root ./portable-runtime oauth-revoke --all
+```
+
+許可される操作は `--scope` で指定した範囲だけです。`token-issue` のトークンは公開URLでは受け付けません。`config/runtime.json` に `tunnel` を設定して `serve --tunnel` を使うと、サーバーの準備後にngrokを起動し、公開URLが届くことを確かめてから公開します。終了時は先にトンネルを閉じます。ほかのトンネルを使う場合は `--public-url` だけを指定し、元の `Host` ヘッダーを保って転送してください。公開URLを変えた場合は接続をやり直してください。設計と制限は [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) を参照してください。
+
 ## ポータブルルート構成
 
 ```text
@@ -115,4 +183,4 @@ CIはUbuntu / WindowsとPython 3.11 / 3.12 / 3.13の組み合わせで実行し�
 
 ## Security and local MCP endpoint
 
-The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. Native provider stream selection is explicit and has a regression fix ensuring the stream branch is reachable only when the namespaced stream extension and progress token are both present. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` enables MCP progress notifications while preserving the normal invoke/result path. To explicitly select the provider's native stream path, also set the extension `_meta.portable-cli-mcp.stream: true`; persisted provider events and progress notifications are then forwarded to that session's GET stream. Token revocation and session deletion terminate open SSE streams. MCP `notifications/cancelled` requests are correlated to active tool calls and forwarded to the provider; unconfirmed cancellation is recorded as UNKNOWN. A raw HTTP disconnect is not treated as cancellation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only; tunnel lifecycle and remote exposure remain disabled.
+The current implementation includes scoped bearer tokens, a durable approval queue, authenticated loopback IPC, and an authenticated MCP Streamable HTTP endpoint. Native provider stream selection is explicit and has a regression fix ensuring the stream branch is reachable only when the namespaced stream extension and progress token are both present. POST supports negotiated JSON or one-message SSE responses; GET supports session-bound SSE notifications with per-session `Last-Event-ID` recovery (512-event bounded window). Supplying `_meta.progressToken` on `tools/call` enables MCP progress notifications while preserving the normal invoke/result path. To explicitly select the provider's native stream path, also set the extension `_meta.portable-cli-mcp.stream: true`; persisted provider events and progress notifications are then forwarded to that session's GET stream. Token revocation and session deletion terminate open SSE streams. MCP `notifications/cancelled` requests are correlated to active tool calls and forwarded to the provider; unconfirmed cancellation is recorded as UNKNOWN. A raw HTTP disconnect is not treated as cancellation. See [Security and Transport Stage](docs/SECURITY_AND_TRANSPORT_STAGE_v0.1.md) for setup and limitations. The endpoint binds to loopback only and starts a tunnel only with `serve --tunnel`; requests for a public host name are served only with `serve --public-url`, and only with OAuth access tokens.

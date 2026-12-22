@@ -208,7 +208,10 @@ class AuthenticatedIPCClient:
         self.host, self.port, self.secret = host, port, secret
         self.timeout, self.max_message_bytes = timeout, max_message_bytes
 
-    async def call(self, method: str, params: dict[str, Any] | None = None):
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None,
+        *, response_timeout: float | None = None,
+    ):
         if not isinstance(method, str) or not method:
             raise ValueError("method must be a non-empty string")
         if params is not None and not isinstance(params, dict):
@@ -223,7 +226,9 @@ class AuthenticatedIPCClient:
                 "method": method, "params": params or {},
             }, self.max_message_bytes))
             await asyncio.wait_for(writer.drain(), self.timeout)
-            line = await asyncio.wait_for(reader.readline(), self.timeout)
+            line = await asyncio.wait_for(
+                reader.readline(), self.timeout if response_timeout is None else response_timeout
+            )
             response = _decode_frame(line, self.max_message_bytes)
             if response.get("jsonrpc") != "2.0" or response.get("id") != request_id:
                 raise IPCError("IPC response correlation failed")

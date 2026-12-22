@@ -151,13 +151,13 @@ class ACPClientServiceTests(unittest.TestCase):
             broker = FakeApprovalBroker({"allow": True, "content": {"name": "Ada", "age": 37}})
             adapter = AntigravityACPAdapter(approval_broker=broker)
             permission = await adapter._handle_server_request("session/request_permission", {
-                "sessionId": "s1", "title": "Run tool",
+                "sessionId": "s1", "toolCall": {"toolCallId": "t1", "title": "Run tool"},
                 "options": [
                     {"optionId": "allow", "kind": "allow_once"},
                     {"optionId": "deny", "kind": "reject_once"},
                 ],
             })
-            self.assertEqual(permission, {"outcome": "selected", "optionId": "allow"})
+            self.assertEqual(permission, {"outcome": {"outcome": "selected", "optionId": "allow"}})
             elicitation = await adapter._handle_server_request("elicitation/create", {
                 "mode": "form", "message": "Provide details",
                 "requestedSchema": {
@@ -197,7 +197,7 @@ class ACPClientServiceTests(unittest.TestCase):
             self.assertTrue(await client._cancel_server_request(42))
             await asyncio.gather(pending, return_exceptions=True)
             self.assertEqual(writes, [{
-                "jsonrpc": "2.0", "id": 42, "result": {"outcome": "cancelled"}
+                "jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "cancelled"}}
             }])
             client._server_request_done(42, pending)
             self.assertNotIn(42, client._server_request_tasks_by_id)

@@ -93,6 +93,15 @@ class ConfigTests(unittest.TestCase):
             atomic_write_json(path, {"ok": True})
             self.assertEqual(json.loads(path.read_text()), {"ok": True})
 
+    def test_init_creates_a_missing_root_and_a_bom_is_accepted(self):
+        from portable_cli_mcp.cli import main
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "new" / "runtime"
+            self.assertEqual(main(["--root", str(root), "init"]), 0)
+            path = root / "config" / "runtime.json"
+            path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+            self.assertEqual(load_config(root), RuntimeConfig())
+
 
 if __name__ == "__main__":
     unittest.main()

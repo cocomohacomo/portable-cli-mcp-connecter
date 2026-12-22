@@ -84,6 +84,20 @@ The modern profile is implemented and is undergoing official conformance validat
 - macOS is intentionally unsupported; no macOS compatibility claim or CI job is maintained.
 - macOS-specific validation is not a release acceptance gate.
 
+## Behavioral verification gate and session.send
+
+- `portable-cli-mcp verify <provider>` runs the real operation through the isolated worker and publishes the capability only when the observed reply is correct. `verification.py` lists the probes; a capability without a probe cannot be verified. Only `session.send` has one.
+- A verification is bound to a fingerprint of CLI version and size, adapter settings, host and OS user. A mismatch, or a failed or interrupted recheck, leaves the capability UNKNOWN.
+- `session.send` is implemented for both providers and reports provider errors as FAILED runs. Claude workers accept `cli_path`.
+- Tested with a fake ACP agent through the real Runtime/Guardian/worker path, and with fake SDK clients for Claude. A real signed-out Claude CLI was correctly refused.
+- ACP permission responses are nested as the ACP schema requires, a duplicate request ID returns the original answer, and a relative Antigravity `workspace` works as documented. Approvals have no automatic probe, but were tried by hand: on 2026-12-23 (JST) signed-in Claude and Antigravity CLIs on a Windows 10 PC answered, wrote a file and ran an approved command through Claude and ngrok. Continuing an Antigravity conversation, cancelling and refusing were not tried there yet.
+
+## Claude on the web
+
+- `serve --tunnel`, background runs with `run.result`, and public request limits are implemented. See `SECURITY_AND_TRANSPORT_STAGE_v0.1.md` for the design and `CLAUDE_WEB_SETUP.md` for the setup steps.
+- Tested end to end with the official MCP Python SDK client over TLS: OAuth, tool list, short and long runs, and approval, using a stand-in for `agy acp` and for ngrok.
+- Not yet tested: the real ngrok agent, a connection from Claude on the web, signed-in CLIs, and a physical USB drive.
+
 ## Residual work register
 
 | Priority | Area | Remaining work | Acceptance evidence |
@@ -95,7 +109,7 @@ The modern profile is implemented and is undergoing official conformance validat
 | P1 | Antigravity | ACP filesystem, terminal lifecycle, form elicitation, permission and cancellation handling implemented with fake-provider coverage. Remaining: complete negotiated-method/schema audit and authenticated live ACP conformance | ACP protocol fixture matrix and authenticated Antigravity CLI tests |
 | P1 | Security | Host-bound MCP credential set/status/rotate/delete CLI is implemented with verified writes, expected-current guarded rotation and rollback. Remaining: real OS-keyring integration, native CLI auth lifecycle, recovery/re-auth drills, threat-model review | Windows/Linux keyring integration tests, rotation/rollback/recovery fault injection, secret-leak scans |
 | P1 | Operations | Implemented atomic cross-process heartbeat/status registry, one-second refresh, five-second freshness lease, redacted health snapshot and live `status` CLI reader. Remaining: operational soak under real USB/network/filesystem interruption and external monitoring integration | `src/portable_cli_mcp/status_registry.py`, `tests/test_status_registry.py`, `tests/test_runtime.py`; dedicated-host heartbeat expiry/recovery checks |
-| P2 | Remote | Tunnel provider abstraction with authenticated lifecycle | security integration tests; loopback remains default |
+| P2 | Remote | ngrok lifecycle is implemented. Remaining: check with the real agent on Windows without administrator rights, and a real Claude web connection | `tests/test_tunnel.py`; run of `CLAUDE_WEB_SETUP.md` on the target PC |
 | P2 | Portability | USB filesystem, sudden removal, safe-eject and WAL compatibility | physical test matrix |
 | P2 | Release | Packaging, upgrade, rollback and clean-machine install | release artifact smoke tests |
 
@@ -128,7 +142,7 @@ The modern profile is implemented and is undergoing official conformance validat
 ### Batch C: Runtime and provider parity
 
 1. [done] Load adapters only from validated provider configuration.
-2. [partial] Perform native handshake and behavior probes.
+2. [partial] Perform native handshake and behavior probes. `session.send` and `session.resume` have probes; other operations do not.
 3. [done] Publish only individually verified capabilities as AVAILABLE.
 4. [partial] Claude public SDK session listing, metadata, transcript, fork, delete, rename, tag, and subagent helpers are now exposed; finish permissions, hooks, tools, and MCP controls.
 5. [partial] Antigravity ACP session list/load/fork/resume/close/delete/set-title are capability-gated; finish filesystem, terminal, elicitation, and complete permission/cancellation mapping.
@@ -140,8 +154,7 @@ The modern profile is implemented and is undergoing official conformance validat
 2. Cross-process health and heartbeat.
 3. Credential lifecycle and encrypted vault for officially supported credential
    types only. Never scrape OS keychains or copy raw keychain secrets.
-4. Tunnel provider abstraction; no remote exposure until authentication,
-   origin policy, revocation and protocol behavior are verified.
+4. [done] ngrok tunnel, behind OAuth, origin policy and revocation. Real-agent check remains.
 5. USB filesystem and safe-eject testing.
 
 ## Non-negotiable invariants

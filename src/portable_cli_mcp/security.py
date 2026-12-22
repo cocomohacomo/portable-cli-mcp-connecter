@@ -24,6 +24,14 @@ class SecurityError(RuntimeError):
     pass
 
 
+def scope_allows(granted: Iterable[str], scope: str) -> bool:
+    """Match an exact scope, ``*``, or a ``provider:*`` wildcard."""
+    return any(
+        item in (scope, "*") or (item.endswith(":*") and scope.startswith(item[:-1]))
+        for item in granted
+    )
+
+
 class HostCredentialBroker:
     """Host-bound credentials stored only through a recognized OS keyring backend."""
 
@@ -217,10 +225,7 @@ class TokenBroker:
             return False
         if row["expires_at"] is not None and row["expires_at"] <= time.time():
             return False
-        scopes = json.loads(row["scopes_json"])
-        return scope in scopes or "*" in scopes or any(
-            granted.endswith(":*") and scope.startswith(granted[:-1]) for granted in scopes
-        )
+        return scope_allows(json.loads(row["scopes_json"]), scope)
 
     def revoke(self, token_id: str) -> bool:
         with self._lock, self._connect() as db:
@@ -276,13 +281,26 @@ class ApprovalBroker:
                                  (approval_id,)).fetchone()
             if row and row[0] in ("approved", "denied"):
                 return json.loads(row[1] or "{}")
-            if row and row[2] <= time.time():
-                break
-            await asyncio.sleep(self.poll_interval)
+            if row and (row[0] == "expired" or row[2] <= time.time()):
+                break  # Withdrawn with its run, or too late.
+            try:
+                await asyncio.sleep(self.poll_interval)
+            except asyncio.CancelledError:
+                self._expire(approval_id)  # Nobody waits for the decision any more.
+                raise
+        self._expire(approval_id)
+        raise TimeoutError("approval decision was not received before expiry")
+
+    def _expire(self, approval_id: str) -> None:
         with self._connect() as db:
             db.execute("UPDATE approvals SET state='expired' WHERE approval_id=? AND state='pending'",
                        (approval_id,))
-        raise TimeoutError("approval decision was not received before expiry")
+
+    def withdraw(self, provider: str, request_id: str) -> None:
+        """Close the open requests of a run that was stopped."""
+        with self._connect() as db:
+            db.execute("""UPDATE approvals SET state='expired'
+                WHERE provider=? AND request_id=? AND state='pending'""", (provider, request_id))
 
     def decide(self, approval_id: str, *, allow: bool, decision: dict[str, Any] | None = None) -> bool:
         if not isinstance(allow, bool):

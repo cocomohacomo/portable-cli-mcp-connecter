@@ -103,6 +103,9 @@ class ProviderCapabilities:
     capabilities: tuple[Capability, ...]
     detected_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     diagnostics: tuple[str, ...] = ()
+    # Identifies the exact CLI, SDK, options and host a verification applies to.
+    # Empty means "could not be identified", which can never match a verification.
+    environment_fingerprint: str = ""
 
     def __post_init__(self) -> None:
         if not _ID_RE.fullmatch(self.provider_id):
@@ -149,7 +152,26 @@ class ProviderCapabilities:
             capabilities=tuple(capabilities),
             detected_at=value.get("detected_at", datetime.now(timezone.utc).isoformat()),
             diagnostics=tuple(diagnostics),
+            environment_fingerprint=str(value.get("environment_fingerprint", "")),
         )
+
+    def with_verification(self, capability_id: str, evidence: str | None) -> "ProviderCapabilities":
+        """Return a copy with one capability verified, or UNKNOWN when evidence is None."""
+        if self.get(capability_id) is None:
+            raise CapabilityUnavailable(f"{self.provider_id}.{capability_id} is not declared")
+
+        def update(item: Capability) -> Capability:
+            if item.capability_id != capability_id:
+                return item
+            kept = tuple(x for x in item.evidence if not x.startswith("behavioral-verification:"))
+            if evidence is None:
+                return replace(item, status=CapabilityStatus.UNKNOWN, evidence=kept)
+            return replace(
+                item, status=CapabilityStatus.AVAILABLE,
+                evidence=(*kept, f"behavioral-verification:{evidence}"),
+            )
+
+        return replace(self, capabilities=tuple(update(item) for item in self.capabilities))
 
     def get(self, capability_id: str) -> Capability | None:
         return next((item for item in self.capabilities if item.capability_id == capability_id), None)
@@ -161,6 +183,7 @@ class ProviderCapabilities:
             "adapter_version": self.adapter_version,
             "primary_interface": self.primary_interface,
             "detected_at": self.detected_at,
+            "environment_fingerprint": self.environment_fingerprint,
             "diagnostics": list(self.diagnostics),
             "capabilities": [item.to_dict() for item in self.capabilities],
         }

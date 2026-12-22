@@ -1,6 +1,8 @@
 import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from portable_cli_mcp.http_transport import MCPStreamableHTTPServer, _log_level_allows
 
@@ -126,6 +128,37 @@ class MCPHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
         await writer.wait_closed()
         return headers["mcp-session-id"]
 
+
+    async def restart(self, session_db):
+        await self.server.close()
+        self.server = MCPStreamableHTTPServer(
+            FakeGateway(), port=0, token_validator=lambda token: token in ("test-token", "other-token"),
+            session_db=session_db)
+        await self.server.start()
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def test_a_session_survives_a_restart_only_for_its_owner(self):
+        async def status(method, body=None, **options):
+            _, writer, code, _ = await self.request(method, body, **options)
+            writer.close()
+            return code
+
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "security.sqlite3"
+            await self.restart(database)
+            session = await self.initialize()
+            self.assertNotIn(session.encode(), database.read_bytes())
+            await self.restart(database)
+            self.assertIsNone(self.server._session_store.restore(session, self.server._token_owner("other-token")))
+            self.assertEqual(await status("POST", ping, session=session), 200)
+            self.assertEqual(await status("POST", ping, session="unknown"), 404)
+            await self.restart(database)
+            self.assertEqual(await status("GET", session=session, last_event_id=7), 200)
+            self.assertEqual(await status("DELETE", session=session), 200)
+            await self.restart(database)
+            self.assertEqual(await status("POST", ping, session=session), 404)
+            await self.server.close()
 
     async def test_2026_server_discover_requires_protocol_and_method_headers(self):
         body = {

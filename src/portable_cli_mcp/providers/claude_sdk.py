@@ -9,12 +9,19 @@ import asyncio
 import importlib.metadata
 import importlib.util
 import math
+import os
 import re
+from collections import deque
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Mapping
 
 from ..adapter import AdapterError, AdapterEvent, AdapterHealth, AdapterRequest, AdapterResult
 from ..capabilities import Capability, CapabilityStatus, ProviderCapabilities
+from .detection import identify_cli, resolve_command
+from .send import SEND_INPUT_SCHEMA, SEND_LIMITATIONS, activity_line, send_description, send_result
 
 
 def _plain(value: Any) -> Any:
@@ -31,15 +38,50 @@ def _plain(value: Any) -> Any:
     return str(value)
 
 
+# Without it the SDK runs a bare model that lacks the CLI's tool guidance.
+CLAUDE_CODE_PROMPT = {"type": "preset", "preset": "claude_code"}
+# Long enough for a question to travel through a chat to a person and back.
+DEFAULT_APPROVAL_SECONDS = 600.0
+INTERRUPT_GRACE_SECONDS = 10.0
+
+
+def describe_tool_call(name: str, tool_input: Any) -> str:
+    """One readable line: the command, file or query a tool call is about."""
+    if isinstance(tool_input, Mapping):
+        for key in ("command", "file_path", "notebook_path", "url", "query", "pattern", "description", "skill"):
+            if isinstance(value := tool_input.get(key), str) and value:
+                return f"{name}: {value}"
+    return name
+
+
+@dataclass
+class _Run:
+    session_id: str | None = None
+    client: Any = None
+    cancelled: bool = False
+    stopper: asyncio.Task | None = None
+    activity: deque[str] = field(default_factory=lambda: deque(maxlen=20))
+
+    def note(self, block: Any, nested: bool) -> None:
+        name, text = getattr(block, "name", None), getattr(block, "text", None)
+        if isinstance(name, str):
+            line = describe_tool_call(name, getattr(block, "input", None))
+        elif isinstance(text, str) and text.strip():
+            line = text
+        else:
+            return
+        self.activity.append(("(subagent) " if nested else "") + activity_line(line))
+
+
 class ClaudeAgentSDKAdapter:
     provider_id = "claude"
-    adapter_version = "0.2.0"
+    adapter_version = "0.3.0"
 
     def __init__(
         self, *, cwd: str | None = None, permission_mode: str | None = None,
         model: str | None = None, max_turns: int | None = None,
         hooks: Mapping[str, Any] | None = None,
-        approval_broker: Any = None, approval_timeout: float = 120.0,
+        approval_broker: Any = None, approval_timeout: float = DEFAULT_APPROVAL_SECONDS,
         credential_broker: Any = None,
         allowed_tools: list[str] | None = None,
         disallowed_tools: list[str] | None = None,
@@ -47,7 +89,11 @@ class ClaudeAgentSDKAdapter:
         setting_sources: list[str] | None = None,
         system_prompt: str | None = None, add_dirs: list[str] | None = None,
         max_budget_usd: float | None = None, fallback_model: str | None = None,
+        cli_path: str | None = None,
     ) -> None:
+        # Anchored now: the SDK runs the CLI with `cwd`, not the portable root.
+        self.cli_path = resolve_command(cli_path) if cli_path is not None else None
+        self._cli_executable: str | None = self.cli_path
         self.cwd = cwd
         self.permission_mode = permission_mode
         self.model = model
@@ -82,11 +128,14 @@ class ClaudeAgentSDKAdapter:
                 raise ValueError("max_budget_usd must be a finite positive number")
         self._sdk: Any = None
         self._client: Any = None
+        self._options_type: Any = None
         self._lock = asyncio.Lock()
         self._started = False
         self._version = "not-installed"
         self._session_id: str | None = None
         self._active_request: str | None = None
+        self._runs: dict[str, _Run] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self._available_tools: list[str] = []
 
     @classmethod
@@ -201,11 +250,16 @@ class ClaudeAgentSDKAdapter:
             resolved[name] = spec
         return resolved
 
-    async def _permission_callback(self, tool_name: str, input_data: dict[str, Any], context: Any):
+    async def _permission_callback(self, tool_name: str, input_data: dict[str, Any], context: Any,
+                                   *, request_id: str | None = None):
         from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
         if self.approval_broker is None:
             return PermissionResultDeny(message="No approval broker is available; tool call denied")
-        request_id = self._active_request or "claude-unbound"
+        if tool_name == "AskUserQuestion":
+            return PermissionResultDeny(message=(
+                "Nobody can answer questions during this run. If you cannot go on without the answer, end your "
+                "turn with the question; the caller can reply in this same conversation."))
+        request_id = request_id or self._active_request or "claude-unbound"
         try:
             decision = await self.approval_broker.request(
                 "claude", request_id,
@@ -251,16 +305,19 @@ class ClaudeAgentSDKAdapter:
                 built.setdefault(event, []).append(HookMatcher(matcher=matcher, hooks=[callback]))
         return built
 
-    def _options_kwargs(self, *, resume: str | None = None) -> dict[str, Any]:
+    def _options_kwargs(self, *, resume: str | None = None, request_id: str | None = None) -> dict[str, Any]:
         options: dict[str, Any] = {}
         for key, value in (
             ("cwd", self.cwd), ("permission_mode", self.permission_mode),
             ("model", self.model), ("fallback_model", self.fallback_model),
             ("max_turns", self.max_turns), ("max_budget_usd", self.max_budget_usd),
-            ("system_prompt", self.system_prompt),
+            ("system_prompt", self.system_prompt or CLAUDE_CODE_PROMPT),
         ):
             if value is not None:
                 options[key] = value
+        if self._cli_executable is not None:
+            # Run exactly the executable that detection identified.
+            options["cli_path"] = self._cli_executable
         if self.allowed_tools:
             options["allowed_tools"] = self.allowed_tools
         if self.disallowed_tools:
@@ -278,12 +335,30 @@ class ClaudeAgentSDKAdapter:
             options["add_dirs"] = self.add_dirs
         # Always install the callback. Without a broker it returns PermissionResultDeny,
         # preventing the SDK from falling back to an unmediated interactive permission path.
-        options["can_use_tool"] = self._permission_callback
+        options["can_use_tool"] = (
+            self._permission_callback if request_id is None
+            else partial(self._permission_callback, request_id=request_id))
+        if "wait_for_background_agents" in getattr(self._options_type, "__dataclass_fields__", {}):
+            # Otherwise the CLI is stopped while subagents it started still work.
+            options["wait_for_background_agents"] = True
         if self._hooks:
             options["hooks"] = self._build_hooks()
         if resume is not None:
             options["resume"] = resume
         return options
+
+    def _cli_command(self) -> str:
+        """Configured path first, then the SDK's own order: bundled CLI, then PATH."""
+        if self.cli_path is not None:
+            return self.cli_path
+        spec = importlib.util.find_spec("claude_agent_sdk")
+        if spec is not None and spec.origin:
+            name = "claude.exe" if os.name == "nt" else "claude"
+            bundled = Path(spec.origin).parent / "_bundled" / name
+            if bundled.is_file():
+                return str(bundled)
+        # The SDK refuses npm's claude.cmd on Windows, so never identify it here.
+        return "claude.exe" if os.name == "nt" else "claude"
 
     async def detect_capabilities(self) -> ProviderCapabilities:
         try:
@@ -295,10 +370,26 @@ class ClaudeAgentSDKAdapter:
                 self._version = importlib.metadata.version("claude-agent-sdk")
             except importlib.metadata.PackageNotFoundError:
                 self._version = "installed-version-unknown"
+        cli_version, fingerprint = "not-probed", ""
+        if available:
+            executable, cli_version, fingerprint = await asyncio.to_thread(
+                identify_cli, self._cli_command(), {
+                    "adapter": self.adapter_version, "sdk": self._version,
+                    "model": self.model, "fallback_model": self.fallback_model,
+                    "permission_mode": self.permission_mode, "max_turns": self.max_turns,
+                    "max_budget_usd": self.max_budget_usd, "system_prompt": self.system_prompt,
+                    "setting_sources": self.setting_sources,
+                },
+            )
+            if executable is not None:
+                self._cli_executable = executable
         caps = tuple(Capability(
             capability_id=cid, title=title, status=CapabilityStatus.UNKNOWN,
             interface="claude-agent-sdk",
-            limitations=("SDK import/connectivity does not prove operation-level parity; behavioral verification required",),
+            description=send_description("Claude Code") if cid == "session.send" else "",
+            input_schema=SEND_INPUT_SCHEMA if cid == "session.send" else {},
+            limitations=SEND_LIMITATIONS if cid == "session.send" else (
+                "SDK import/connectivity does not prove operation-level parity; behavioral verification required",),
             evidence=("official-claude-agent-sdk-public-api",),
         ) for cid, title in (
             ("session.send", "Send prompt"), ("session.stream", "Stream messages"),
@@ -320,7 +411,9 @@ class ClaudeAgentSDKAdapter:
         return ProviderCapabilities(
             self.provider_id, self._version, self.adapter_version, "claude-agent-sdk", caps,
             diagnostics=(("sdk=present" if available else "sdk=missing"),
+                         f"cli_version={cli_version}",
                          "capability_status=unknown_until_behavioral_verification"),
+            environment_fingerprint=fingerprint,
         )
 
     async def start(self) -> None:
@@ -336,6 +429,11 @@ class ClaudeAgentSDKAdapter:
 
     def _new_client(self):
         return self._client_type(options=self._options_type(**self._options_kwargs()))
+
+    async def _disconnect(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.disconnect()
 
     async def _connect(self):
         if not self._started:
@@ -532,28 +630,78 @@ class ClaudeAgentSDKAdapter:
         if request.operation != "session.send":
             raise AdapterError(f"Unsupported Claude SDK operation: {request.operation}")
         requested_session = request.session_id or request.payload.get("session_id")
-        if requested_session and requested_session != self._session_id:
-            await self.invoke(AdapterRequest(request.request_id, "session.resume",
-                                              {"session_id": requested_session}, requested_session))
         prompt = request.payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
-        async with self._lock:
-            client = await self._connect()
-            self._active_request = request.request_id
-            try:
+        if requested_session is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", str(requested_session)):
+            raise ValueError("invalid session_id")
+        run = _Run(session_id=requested_session)
+        self._runs[request.request_id] = run
+        try:
+            # Two turns of one conversation cannot overlap; separate tasks can.
+            async with self._session_lock(requested_session):
+                return await self._send(request.request_id, prompt, run)
+        finally:
+            self._runs.pop(request.request_id, None)
+
+    def _session_lock(self, session_id: str | None) -> asyncio.Lock:
+        if session_id is None:
+            return asyncio.Lock()
+        return self._session_locks.setdefault(session_id, asyncio.Lock())
+
+    async def _send(self, request_id: str, prompt: str, run: "_Run") -> AdapterResult:
+        """One turn in a CLI process of its own, continuing `run.session_id` if set."""
+        if not self._started:
+            raise AdapterError("Claude Agent SDK adapter is not started")
+        client = self._client_type(options=self._options_type(
+            **self._options_kwargs(resume=run.session_id, request_id=request_id)))
+        assistant_text: list[str] = []
+        final: Any = None
+        try:
+            await client.connect()
+            run.client = client
+            if not run.cancelled:
                 await client.query(prompt)
-                messages = []
                 async for message in client.receive_response():
-                    plain = _plain(message)
-                    messages.append(plain)
                     sid = getattr(message, "session_id", None)
                     if sid:
-                        self._session_id = str(sid)
-                return AdapterResult(request.request_id, "completed",
-                                     {"messages": messages}, self._session_id)
-            finally:
-                self._active_request = None
+                        run.session_id = str(sid)
+                    if hasattr(message, "is_error") and hasattr(message, "num_turns"):
+                        # With background agents there can be several; the last one counts.
+                        final = message
+                    elif isinstance(content := getattr(message, "content", None), list) and hasattr(message, "model"):
+                        nested = getattr(message, "parent_tool_use_id", None) is not None
+                        for block in content:
+                            run.note(block, nested)
+                            if not nested and isinstance(getattr(block, "text", None), str):
+                                assistant_text.append(block.text)
+        finally:
+            run.client = None
+            await client.disconnect()
+        text = getattr(final, "result", None)
+        if not isinstance(text, str):
+            text = "\n".join(assistant_text)
+        if run.cancelled:
+            error = "cancelled"
+        elif final is None:
+            error = "no_result"
+        elif final.is_error:
+            error = str(getattr(final, "subtype", None) or "error")
+            if error == "success":  # An API failure is reported as success + is_error.
+                error = "api_error"
+        else:
+            error = None
+        return send_result(
+            request_id, text, run.session_id, error=error,
+            details={"num_turns": getattr(final, "num_turns", None),
+                     "total_cost_usd": getattr(final, "total_cost_usd", None)},
+            usage=_plain(getattr(final, "usage", None)) or {},
+        )
+
+    async def progress(self, request_id: str) -> dict[str, Any]:
+        """What a running `session.send` has done so far."""
+        run = self._runs.get(request_id)
+        return {} if run is None else {"session_id": run.session_id, "activity": list(run.activity)}
 
     async def stream(self, request: AdapterRequest):
         if request.operation != "session.stream":
@@ -582,16 +730,32 @@ class ClaudeAgentSDKAdapter:
                 self._active_request = None
 
     async def cancel(self, request_id: str) -> bool:
+        run = self._runs.get(request_id)
+        if run is not None:
+            run.cancelled = True
+            client = run.client
+            if client is not None:
+                await client.interrupt()
+                # A turn that does not end by itself is ended with its process.
+                run.stopper = asyncio.create_task(self._end_stuck_run(request_id, run, client))
+            return True
         if self._client is None or self._active_request != request_id:
             return False
         await self._client.interrupt()
         return True
+
+    async def _end_stuck_run(self, request_id: str, run: "_Run", client: Any) -> None:
+        await asyncio.sleep(INTERRUPT_GRACE_SECONDS)
+        if self._runs.get(request_id) is run and run.client is client:
+            await client.disconnect()
 
     async def health(self) -> AdapterHealth:
         return AdapterHealth("ready" if self._started else "stopped", self._started, self._version)
 
     async def close(self) -> None:
         self._started = False
+        clients = [run.client for run in self._runs.values() if run.client is not None]
+        await asyncio.gather(*(item.disconnect() for item in clients), return_exceptions=True)
         client, self._client = self._client, None
         if client is not None:
             await client.disconnect()

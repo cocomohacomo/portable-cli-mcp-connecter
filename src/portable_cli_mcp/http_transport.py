@@ -1,6 +1,7 @@
 """MCP Streamable HTTP endpoint with JSON and resumable SSE delivery.
 
-The server binds to loopback unless a separately authenticated tunnel is configured.
+The server always binds to loopback. Requests that arrive through a tunnel are served
+only for the configured public host name, and only with OAuth access tokens.
 SSE replay is bounded to the most recent 512 published JSON-RPC messages.
 """
 from __future__ import annotations
@@ -12,11 +13,16 @@ import hashlib
 import ipaddress
 import json
 import secrets
-from collections import deque
+import sqlite3
+import time
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .gateway import MCPGatewayService, GatewayAuthorizationError, MissingRequiredClientCapability
+from .oauth import OAuthProvider
 
 
 class MCPHTTPError(RuntimeError):
@@ -85,12 +91,19 @@ def _accepts_media_type(header: str, media_type: str) -> bool:
     return False
 
 
-def _mcp_request_id(token: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]) -> str:
+def _mcp_request_id(
+    token: str, scope: str, rpc_id: str | int, tool_name: str, arguments: dict[str, Any]
+) -> str:
+    """Derive the ledger request ID. ``scope`` is what makes the JSON-RPC ID unique.
+
+    Clients restart JSON-RPC IDs for every connection, so without it a repeated
+    prompt in a new conversation would be mistaken for a retry of the old one.
+    """
     fingerprint = hashlib.sha256(json.dumps(
         {"tool": tool_name, "arguments": arguments},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:16]
-    token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    token_fingerprint = hashlib.sha256(f"{token}\0{scope}".encode("utf-8")).hexdigest()[:12]
     rpc_fingerprint = hashlib.sha256(json.dumps(
         rpc_id, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")).hexdigest()[:12]
@@ -111,7 +124,11 @@ def _mcp_tool_result(
             "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
             "isError": state in ("failed", "cancelled", "unknown"),
         }
-        if not modern:
+        if isinstance(value.get("text"), str) and "run" in value:
+            # The agent's answer as plain text, once: a JSON copy would only
+            # use up the client's result size limit.
+            result["content"][0]["text"] = value["text"]
+        elif not modern:
             result["structuredContent"] = value
     if modern and result.get("resultType") != "input_required":
         result["resultType"] = "complete"
@@ -282,6 +299,78 @@ async def _read_http_body(
     return await asyncio.wait_for(reader.readexactly(length), 10)
 
 
+class _SessionStore:
+    """Remembers MCP sessions across restarts.
+
+    Clients should start over when a session is gone, but some keep using the
+    old one, and then every call fails after a restart. Only digests are kept.
+    """
+
+    _LIFETIME_SECONDS = 30 * 86_400
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = path
+        with self._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS mcp_sessions(
+                session_digest TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                protocol_version TEXT NOT NULL, used_at REAL NOT NULL)""")
+            db.execute("DELETE FROM mcp_sessions WHERE used_at<?", (time.time() - self._LIFETIME_SECONDS,))
+
+    @contextmanager
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def _digest(session: str) -> str:
+        return hashlib.sha256(session.encode()).hexdigest()
+
+    def add(self, session: str, owner: str, version: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR REPLACE INTO mcp_sessions VALUES(?,?,?,?)",
+                       (self._digest(session), owner, version, time.time()))
+
+    def restore(self, session: str, owner: str) -> str | None:
+        """The session's protocol version, if this owner started it."""
+        with self._connect() as db:
+            row = db.execute("""UPDATE mcp_sessions SET used_at=? WHERE session_digest=? AND owner=?
+                AND used_at>=? RETURNING protocol_version""",
+                (time.time(), self._digest(session), owner, time.time() - self._LIFETIME_SECONDS)).fetchone()
+        return None if row is None else str(row[0])
+
+    def remove(self, session: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM mcp_sessions WHERE session_digest=?", (self._digest(session),))
+
+
+class _UnauthenticatedLimiter:
+    """Bounds public requests that carry no valid access token, per client and in total."""
+
+    WINDOW_SECONDS = 60.0
+    PER_CLIENT = 30
+    TOTAL = 300
+    MAX_CLIENTS = 1000
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._total = 0
+        self._clients: OrderedDict[str, int] = OrderedDict()
+
+    def allow(self, client: str) -> bool:
+        now = time.monotonic()
+        if now - self._started >= self.WINDOW_SECONDS:
+            self._started, self._total = now, 0
+            self._clients.clear()
+        self._total += 1
+        self._clients[client] = self._clients.get(client, 0) + 1
+        if len(self._clients) > self.MAX_CLIENTS:
+            self._clients.popitem(last=False)
+        return self._total <= self.TOTAL and self._clients.get(client, 0) <= self.PER_CLIENT
+
+
 class MCPStreamableHTTPServer:
     def __init__(
         self,
@@ -292,7 +381,12 @@ class MCPStreamableHTTPServer:
         max_body_bytes: int = 1_000_000,
         token_validator: Callable[[str], bool] | None = None,
         allow_anonymous_loopback: bool = False,
+        oauth: OAuthProvider | None = None,
+        session_db: str | Path | None = None,
     ) -> None:
+        if oauth is not None and allow_anonymous_loopback:
+            # A tunnel connects from loopback, so this would expose the server.
+            raise ValueError("anonymous loopback access cannot be combined with a public URL")
         if host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("MCP HTTP must bind to loopback; remote access requires a secured tunnel")
         if not 0 <= port <= 65535:
@@ -301,7 +395,12 @@ class MCPStreamableHTTPServer:
             raise ValueError("max_body_bytes must be between 1024 and 16000000")
         self.gateway, self.host, self.port = gateway, host, port
         self.max_body_bytes = max_body_bytes
-        base_token_validator = token_validator or (lambda _token: False)
+        self.oauth = oauth
+        local_token_validator = token_validator or (lambda _token: False)
+        base_token_validator = (
+            local_token_validator if oauth is None
+            else lambda value: oauth.authenticate(value) or local_token_validator(value)
+        )
         self.allow_anonymous_loopback = bool(allow_anonymous_loopback)
         self.token_validator = (
             lambda value: value == "__anonymous_loopback__" or base_token_validator(value)
@@ -320,6 +419,52 @@ class MCPStreamableHTTPServer:
         self._subscription_tasks: set[asyncio.Task] = set()
         self._connection_tasks: set[asyncio.Task] = set()
         self._shutdown_event = asyncio.Event()
+        self._limiter = _UnauthenticatedLimiter()
+        self._session_store = None if session_db is None else _SessionStore(session_db)
+
+    def _restore_session(self, session: str | None, owner: str, last_event_id: str) -> None:
+        if self._session_store is None or not session or session in self._sessions:
+            return
+        version = self._session_store.restore(session, owner)
+        if version is None:
+            return
+        self._sessions[session] = owner
+        self._session_protocol_versions[session] = version
+        self._session_log_levels[session] = ""
+        # Events from before the restart are gone; go on counting after them.
+        if last_event_id.isascii() and last_event_id.isdigit() and len(last_event_id) < 16:
+            self._session_event_ids[session] = int(last_event_id)
+
+    async def _rate_limited(self, writer: asyncio.StreamWriter, headers: dict[str, str]) -> bool:
+        """Count one unauthenticated public request; answer 429 and return True over the limit."""
+        # The tunnel appends the address it saw, so only the last entry is trustworthy.
+        client = headers.get("x-forwarded-for", "").rsplit(",", 1)[-1].strip()
+        if self._limiter.allow(client):
+            return False
+        await self._response(writer, 429, {"error": "too many requests"}, {"Retry-After": "60"})
+        return True
+
+    def _token_owner(self, token: str) -> str:
+        """Digest that owns a session; stable across OAuth access-token refreshes."""
+        grant_id = None if self.oauth is None else self.oauth.grant_id(token)
+        identity = token if grant_id is None else f"oauth-grant:{grant_id}"
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    async def _handle_oauth(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        method: str, target: str, headers: dict[str, str],
+    ) -> None:
+        body = b""
+        if method == "POST":
+            try:
+                body = await _read_http_body(reader, headers, 16_384)
+            except OverflowError:
+                await self._response(writer, 413, {"error": "request too large"})
+                return
+        path, _, query = target.partition("?")
+        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        response = self.oauth.handle(method, path, query, content_type, body)
+        await self._response(writer, response.status, response.body, response.headers)
 
     async def start(self) -> None:
         if self._server is not None:
@@ -406,12 +551,11 @@ class MCPStreamableHTTPServer:
             raise ValueError("SSE event must be a JSON-RPC 2.0 object")
         if not isinstance(token, str) or not self.token_validator(token):
             raise ValueError("valid bearer token is required to publish an SSE event")
-        if not isinstance(session_id, str) or not session_id or self._sessions.get(session_id) != hashlib.sha256(token.encode()).hexdigest():
+        if not isinstance(session_id, str) or not session_id or self._sessions.get(session_id) != self._token_owner(token):
             raise ValueError("valid MCP session is required to publish an SSE event")
         encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > self.max_body_bytes:
             raise ValueError("SSE event exceeds configured size limit")
-        token_digest = hashlib.sha256(token.encode()).hexdigest()
         async with self._event_condition:
             event_id = self._session_event_ids.get(session_id, 0) + 1
             self._session_event_ids[session_id] = event_id
@@ -441,7 +585,7 @@ class MCPStreamableHTTPServer:
                 ).encode("ascii")
             )
             await writer.drain()
-            token_digest = hashlib.sha256(token.encode()).hexdigest()
+            token_digest = self._token_owner(token)
             while not writer.is_closing():
                 if not self.token_validator(token) or self._sessions.get(session_id) != token_digest:
                     return
@@ -529,10 +673,15 @@ class MCPStreamableHTTPServer:
         payload: Any = None,
         headers: dict[str, str] | None = None,
     ) -> None:
-        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if isinstance(payload, bytes):
+            body = payload
+        else:
+            body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         phrases = {
             200: "OK",
+            201: "Created",
             202: "Accepted",
+            302: "Found",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
@@ -541,6 +690,7 @@ class MCPStreamableHTTPServer:
             406: "Not Acceptable",
             409: "Conflict",
             413: "Payload Too Large",
+            429: "Too Many Requests",
             500: "Internal Server Error",
         }
         extra = {
@@ -819,7 +969,8 @@ class MCPStreamableHTTPServer:
                         "error": {"code": -32602, "message": "invalid request_id"}})
                     return
             else:
-                request_id = _mcp_request_id(token, rpc_id, tool_name, arguments)
+                request_id = _mcp_request_id(
+                    token, secrets.token_urlsafe(18), rpc_id, tool_name, arguments)
                 gateway_arguments = {"request_id": request_id, "arguments": arguments}
             extension = meta.get("portable-cli-mcp", {})
             if not isinstance(extension, dict) or not isinstance(extension.get("stream", False), bool):
@@ -992,10 +1143,17 @@ class MCPStreamableHTTPServer:
                     return
                 headers[raw_key.lower()] = raw_value.strip()
 
+            via_public_host = self.oauth is not None and self.oauth.matches_host(headers.get("host", ""))
+            if via_public_host and self.oauth.handles(path.partition("?")[0]):
+                if await self._rate_limited(writer, headers):
+                    return
+                await self._handle_oauth(reader, writer, method, path, headers)
+                return
             if path != "/mcp":
                 await self._response(writer, 404, {"error": "not found"})
                 return
             auth = headers.get("authorization", "")
+            challenge = "Bearer" if self.oauth is None else self.oauth.challenge
             anonymous_loopback = False
             if not auth.startswith("Bearer "):
                 peer = writer.get_extra_info("peername")
@@ -1005,19 +1163,25 @@ class MCPStreamableHTTPServer:
                 except ValueError:
                     peer_is_loopback = False
                 if not self.allow_anonymous_loopback or not peer_is_loopback:
+                    if via_public_host and await self._rate_limited(writer, headers):
+                        return
                     await self._response(
                         writer, 401, {"error": "bearer token required"},
-                        {"WWW-Authenticate": "Bearer"},
+                        {"WWW-Authenticate": challenge},
                     )
                     return
                 token = "__anonymous_loopback__"
                 anonymous_loopback = True
             else:
                 token = auth[7:].strip()
-            if not anonymous_loopback and not self.token_validator(token):
+            # Locally issued tokens are not meant for the public endpoint.
+            accepts = self.oauth.authenticate if via_public_host else self.token_validator
+            if not anonymous_loopback and not accepts(token):
+                if via_public_host and await self._rate_limited(writer, headers):
+                    return
                 await self._response(
                     writer, 401, {"error": "invalid or expired bearer token"},
-                    {"WWW-Authenticate": "Bearer"},
+                    {"WWW-Authenticate": challenge},
                 )
                 return
             host_header = headers.get("host", "").lower()
@@ -1036,7 +1200,7 @@ class MCPStreamableHTTPServer:
                 )
             except ValueError:
                 valid_host = False
-            if not valid_host:
+            if not valid_host and not via_public_host:
                 await self._response(writer, 400, {"error": "invalid Host header"})
                 return
             origin = headers.get("origin")
@@ -1055,6 +1219,8 @@ class MCPStreamableHTTPServer:
                     )
                 except ValueError:
                     valid_origin = False
+                if via_public_host:
+                    valid_origin = origin in (self.oauth.issuer, "https://claude.ai")
                 if not valid_origin:
                     await self._response(writer, 403, {"error": "Origin not allowed"})
                     return
@@ -1065,7 +1231,8 @@ class MCPStreamableHTTPServer:
                     {"Allow": "POST"})
                 return
 
-            token_digest = hashlib.sha256(token.encode()).hexdigest()
+            token_digest = self._token_owner(token)
+            self._restore_session(headers.get("mcp-session-id"), token_digest, headers.get("last-event-id", ""))
             if method == "GET":
                 session = headers.get("mcp-session-id", "")
                 if self._sessions.get(session) != token_digest:
@@ -1116,6 +1283,8 @@ class MCPStreamableHTTPServer:
                 self._session_log_levels.pop(session, None)
                 self._events.pop(session, None)
                 self._session_event_ids.pop(session, None)
+                if self._session_store is not None:
+                    self._session_store.remove(session)
                 async with self._event_condition:
                     self._event_condition.notify_all()
                 await self._response(writer, 200)
@@ -1234,6 +1403,8 @@ class MCPStreamableHTTPServer:
                 self._sessions[new_session] = token_digest
                 self._session_protocol_versions[new_session] = negotiated_version
                 self._session_log_levels[new_session] = ""
+                if self._session_store is not None:
+                    self._session_store.add(new_session, token_digest, negotiated_version)
                 result = {
                     "protocolVersion": negotiated_version,
                     "capabilities": {"tools": {"listChanged": False}, "logging": {}},
@@ -1348,7 +1519,8 @@ class MCPStreamableHTTPServer:
                     if not isinstance(internal_request_id, str) or not internal_request_id:
                         raise ValueError("invalid request_id")
                 else:
-                    internal_request_id = _mcp_request_id(token, rpc_id, name, tool_arguments)
+                    internal_request_id = _mcp_request_id(
+                        token, session or "", rpc_id, name, tool_arguments)
                     gateway_arguments = {"request_id": internal_request_id, "arguments": tool_arguments}
                 active_key = (session or "", json.dumps(rpc_id, separators=(",", ":")))
                 if active_key in self._active_calls:

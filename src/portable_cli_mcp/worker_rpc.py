@@ -24,6 +24,11 @@ from .ipc import AuthenticatedIPCClient, AuthenticatedIPCServer, IPCError
 from .worker_protocol import WorkerIdentity
 
 
+# Agent turns routinely outlast the control-plane IPC timeout.
+_TURN_OPERATIONS = frozenset({"session.send"})
+_MAX_TURN_SECONDS = 3600.0
+
+
 def _request_timeout_seconds(request: AdapterRequest) -> float | None:
     """Return the tightest monotonic budget implied by timeout and UTC deadline."""
     budgets: list[float] = []
@@ -118,6 +123,7 @@ class AdapterWorkerRPCServer:
             "adapter.describe": self._describe,
             "adapter.invoke": self._invoke,
             "adapter.cancel": self._cancel,
+            "adapter.progress": self._progress,
             "adapter.health": self._health,
             "adapter.stream.open": self._stream_open,
             "adapter.stream.next": self._stream_next,
@@ -193,6 +199,10 @@ class AdapterWorkerRPCServer:
 
     async def _cancel(self, params: dict[str, Any]) -> bool:
         return bool(await self.adapter.cancel(params["request_id"]))
+
+    async def _progress(self, params: dict[str, Any]) -> dict[str, Any]:
+        progress = getattr(self.adapter, "progress", None)
+        return {} if progress is None else await progress(params["request_id"])
 
     async def _health(self, _params: dict[str, Any]) -> dict[str, Any]:
         return asdict(await self.adapter.health())
@@ -316,13 +326,16 @@ class AdapterWorkerRPCProxy:
     def provider_id(self) -> str:
         return self._provider_id
 
-    async def _call(self, method: str, params: dict[str, Any] | None = None):
+    async def _call(
+        self, method: str, params: dict[str, Any] | None = None,
+        *, response_timeout: float | None = None,
+    ):
         payload = dict(params or {})
         if method != "adapter.describe":
             if self._identity is None:
                 raise IPCError("worker identity handshake is required")
             payload["worker_identity"] = self._identity.to_dict()
-        response = await self._client.call(method, payload)
+        response = await self._client.call(method, payload, response_timeout=response_timeout)
         if not isinstance(response, dict) or "worker_identity" not in response or "result" not in response:
             raise IPCError("worker response envelope is invalid")
         identity = WorkerIdentity.from_dict(response["worker_identity"])
@@ -350,7 +363,15 @@ class AdapterWorkerRPCProxy:
         self._started = True
 
     async def invoke(self, request: AdapterRequest) -> AdapterResult:
-        data = await self._call("adapter.invoke", {"request": _request_dict(request)})
+        response_timeout = None
+        if request.operation in _TURN_OPERATIONS:
+            budget = _request_timeout_seconds(request)
+            # The worker enforces the budget; the margin lets it report the outcome.
+            response_timeout = (_MAX_TURN_SECONDS if budget is None else budget) + 5.0
+        data = await self._call(
+            "adapter.invoke", {"request": _request_dict(request)},
+            response_timeout=response_timeout,
+        )
         result = AdapterResult(**data)
         if result.request_id != request.request_id:
             raise IPCError("worker returned mismatched request id")
@@ -358,6 +379,9 @@ class AdapterWorkerRPCProxy:
 
     async def cancel(self, request_id: str) -> bool:
         return bool(await self._call("adapter.cancel", {"request_id": request_id}))
+
+    async def progress(self, request_id: str) -> dict[str, Any]:
+        return dict(await self._call("adapter.progress", {"request_id": request_id}))
 
     async def health(self) -> AdapterHealth:
         return AdapterHealth(**await self._call("adapter.health"))
