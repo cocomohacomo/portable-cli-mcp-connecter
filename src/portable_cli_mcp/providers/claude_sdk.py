@@ -51,6 +51,7 @@ class ClaudeAgentSDKAdapter:
         self.model = model
         self.max_turns = max_turns
         self._hooks = dict(hooks or {})
+        self._validate_hook_config(self._hooks)
         self.approval_broker = approval_broker
         if isinstance(approval_timeout, bool) or not isinstance(approval_timeout, (int, float)) or not 1 <= approval_timeout <= 3600:
             raise ValueError("approval_timeout must be between 1 and 3600 seconds")
@@ -78,6 +79,26 @@ class ClaudeAgentSDKAdapter:
         self._session_id: str | None = None
         self._active_request: str | None = None
         self._available_tools: list[str] = []
+
+    @classmethod
+    def _validate_hook_config(cls, hooks: Mapping[str, Any]) -> None:
+        if not isinstance(hooks, Mapping):
+            raise ValueError("hooks must be an object")
+        for event, rules in hooks.items():
+            if event != "PreToolUse" or not isinstance(rules, list):
+                raise ValueError("only declarative PreToolUse deny hooks are supported")
+            for rule in rules:
+                if not isinstance(rule, Mapping):
+                    raise ValueError("hook rule must be an object")
+                matcher = rule.get("matcher")
+                if matcher is not None and not isinstance(matcher, str):
+                    raise ValueError("hook matcher must be a string or null")
+                denied = cls._string_list(rule.get("deny_tools", []), "deny_tools")
+                if not denied:
+                    raise ValueError("PreToolUse deny hook requires at least one deny_tools entry")
+                reason = rule.get("reason", "Blocked by portable CLI policy")
+                if not isinstance(reason, str) or not reason:
+                    raise ValueError("hook reason must be a non-empty string")
 
     @staticmethod
     def _string_list(value: Any, name: str) -> list[str]:
