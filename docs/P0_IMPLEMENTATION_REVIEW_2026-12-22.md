@@ -46,13 +46,13 @@ Reviewed the consolidated P0 batch on feat/windows-suspended-job-assignment befo
 2. An SSE keepalive byte literal contained escaped backslash characters instead of actual CR/LF bytes. Corrected.
 3. MCP tool schemas exposed internal bridge envelope fields (request_id, nested arguments). Tool schemas now expose provider-native input schemas; the HTTP adapter creates the durable envelope internally.
 4. The modern protocol profile initially lacked discovery, subscription acknowledgement and schema-declared parameter-header validation. These are now implemented and covered by focused tests.
-5. A workflow-wide cancel-in-progress=false group allowed queued macOS jobs to block later workflow runs. Six Ubuntu/Windows matrix jobs were occupying the available concurrent slots while the three macOS cells remained pending. The workflow now cancels superseded PR runs, executes the macOS matrix first, and gates other OS jobs on the macOS matrix.
+5. Six Ubuntu/Windows matrix jobs occupied available concurrent slots while macOS cells remained queued. The workflow now runs a dedicated macOS matrix first, gates Ubuntu/Windows on its completion, uses per-matrix-cell concurrency keys, and uses !cancelled() so superseded downstream jobs do not keep consuming slots. A workflow-wide lock was removed so a new Mac-first run can start while stale jobs drain.
 
 ## Remaining acceptance gates
 
-- The official 2026-07-28 server-stateless scenario reached 28/28 checks on an earlier reviewed head; tools/list and simple-text scenarios also passed. The progress scenario exposed a fixture that emitted only one progress event; the fixture now emits three. Final CI matrix and all targeted official MCP conformance scenarios must pass on the current PR head.
+- Official MCP conformance evidence on PR #4: 2026-07-28 server-stateless 28/28; tools/list 4/4; simple-text 2/2; progress 2/2; custom-header validation 10/10; tool-error 2/2. The 2025-11-25 compatibility pass reached initialize 3/3, tools/list 3/3, simple-text 2/2 and progress 2/2. Its logging scenario expected three messages while the fixture emitted one; the fixture now emits three and the rerun is pending. The 2025 SSE multi-stream scenario has not yet run on a green conformance pass. Final CI matrix and all targeted MCP conformance scenarios must pass on the current PR head.
 - Windows CI must validate the suspended-start, Job Object descendant-tree and abrupt Guardian-termination fault-injection tests. User-hosted Windows hardware validation remains a separate operational check.
-- Cross-process parent-death and delayed/duplicate terminal-frame fault injection for Worker RPC remains.
+- Worker stdin-EOF detection, active-stream cleanup, in-flight IPC cancellation and generation-fenced duplicate terminal handling now have focused tests. The final current-head CI run must validate these paths; a real provider-backed worker process crash/restart remains an integration acceptance check.
 - Full MCP server capabilities outside this product's tools-only gateway (resources, prompts, sampling and elicitation) are not part of this P0 transport claim.
 - USB sudden-removal, safe-eject and filesystem/WAL tests require physical hardware.
 
