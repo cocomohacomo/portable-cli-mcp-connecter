@@ -48,7 +48,7 @@ USBメモリ上のClaude CLIとAntigravity CLIを、Claude Webからサブエー
    ```json
    {
      "workers": {
-       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work"}},
+       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work", "permission_mode": "acceptEdits"}},
        "antigravity": {"options": {"command": "bin/agy.exe", "workspace": "work"}}
      },
      "tunnel": {
@@ -89,14 +89,15 @@ USBを挿し、`cd F:\pcmc` の後に手順5だけを実行します。終了は
 ## 使い方の注意
 
 - **長い依頼**: Claude Webは1回の呼び出しを240秒で打ち切ります。そのため180秒を超えた依頼は裏で続け、Claudeが `run__result` で答えを受け取ります。1件の上限は1時間です。
-- **ファイルの変更**: 既定では、CLIがファイル変更やコマンド実行をするたびにPC側の承認が必要です。120秒以内に承認しないと拒否されます。
+- **ファイルの変更**: 手順3の設定（`"permission_mode": "acceptEdits"`）では、Claude CLIは `work` 内のファイルの作成・編集・移動・削除を承認なしで行います。Claude Webからの依頼だけでファイルが変わるため、`work` には消えて困るファイルの原本を置かないでください。
+- **承認が必要な操作**: `work` の外の変更や、その他のコマンド実行には、PC側の承認が必要です。Antigravityにはこの設定が効かないため、Antigravityが求める承認は従来どおりです。120秒以内に承認しないと拒否されます。
 
   ```powershell
   py -m portable_cli_mcp.cli --root portable-runtime approval-list
   py -m portable_cli_mcp.cli --root portable-runtime approval-decide 表示されたID --allow
   ```
 
-  Claude CLIで `work` 内の編集を毎回承認したくない場合は、`claude` の `options` に `"permission_mode": "acceptEdits"` を加え、`verify claude` をやり直します。Claude Webからの依頼だけでファイルが変わるようになるため、必要な場合だけ設定してください。
+  Claude CLIの編集も毎回承認したい場合は、`permission_mode` の項目を消します。設定を変えたら `verify claude` をやり直します。
 - **接続の取り消し**: `oauth-revoke --all` ですべての接続を無効にします。
 - **ngrok無料プランの上限**: 月に1 GB、20,000リクエストです。
 

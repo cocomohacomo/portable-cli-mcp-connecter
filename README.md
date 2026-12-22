@@ -79,13 +79,13 @@ portable-cli-mcp --root ./portable-runtime credential-delete docs-token
    ```json
    {
      "workers": {
-       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work"}},
+       "claude": {"options": {"cli_path": "bin/claude.exe", "cwd": "work", "permission_mode": "acceptEdits"}},
        "antigravity": {"options": {"command": "bin/agy.exe", "workspace": "work"}}
      }
    }
    ```
 
-   使わないCLIの項目は書かないでください。`cwd` と `workspace` のフォルダーは先に作成します。Claudeの利用には `python -m pip install -e ".[claude]"` が必要です。`cli_path` を省略すると、SDK同梱のCLI、PATH上のCLIの順に使います。Windowsでは `claude.exe` を指定します（`.cmd` / `.bat` は不可）。
+   使わないCLIの項目は書かないでください。`cwd` と `workspace` のフォルダーは先に作成します。Claudeの利用には `python -m pip install -e ".[claude]"` が必要です。`cli_path` を省略すると、SDK同梱のCLI、PATH上のCLIの順に使います。Windowsでは `claude.exe` を指定します（`.cmd` / `.bat` は不可）。`"permission_mode": "acceptEdits"` は `cwd` 内のファイルの編集と削除を承認なしで許可します。毎回承認したい場合はこの項目を消します。
 
 2. 各CLIを直接起動してログインします。
 
